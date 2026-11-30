@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch Plasma wallpaper changes
+
+[Path]
+PathChanged=%h/.config/plasma-org.kde.plasma.desktop-appletsrc
+PathModified=%h/.config/plasma-org.kde.plasma.desktop-appletsrc
+Unit=wallpaper-lock-sync.service
+
+[Install]
+WantedBy=default.target

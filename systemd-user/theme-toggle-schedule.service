@@ -1,0 +1,10 @@
+[Unit]
+Description=Apply scheduled light/dark theme
+After=plasma-plasmashell.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/theme-toggle schedule apply
+
+[Install]
+WantedBy=default.target

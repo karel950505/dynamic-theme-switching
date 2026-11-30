@@ -1,0 +1,41 @@
+#!/bin/bash
+# Compatibility wrapper used by the interactive theme switcher (DIYS bar).
+# All the work is done by theme-toggle, so the toggle, the tray, the schedule
+# and this menu share one code path: visual-only profile apply, one look-and-feel
+# apply, cursor pinned, matching SDDM theme + background, no session/shortcut
+# files touched.
+#
+# Usage: change_konsave_and_sddm_theme -t <theme name> -m <Light|Dark|Alt>
+
+THEME_TOGGLE="${THEME_TOGGLE:-${HOME:-/home/karel}/.local/bin/theme-toggle}"
+
+usage() {
+    echo "Usage: $0 -t <theme name> -m <theme mode>"
+    echo
+    echo "  -t  Theme family (MacVentura, MacSonoma, MacMonterey, MacTahoe, MacGoldenGate, MacWhiteSur)"
+    echo "  -m  Theme mode (Light, Dark, Alt - Alt only for MacWhiteSur)"
+    echo "  -k  Keep the active wallpaper when the theme family changes"
+    echo
+    echo "Available profiles:"
+    "${HOME:-/home/karel}/.local/bin/konsave" -l 2>/dev/null
+    exit 1
+}
+
+theme_name=""
+theme_mode=""
+extra=()
+while getopts ":t:m:kh" opt; do
+    case $opt in
+        t) theme_name=$OPTARG ;;
+        m) theme_mode=$OPTARG ;;
+        k) extra+=(--keep-wallpaper) ;;
+        h) usage ;;
+        \?) echo "Invalid option: -$OPTARG" >&2; exit 1 ;;
+        :) echo "Option -$OPTARG requires an argument." >&2; exit 1 ;;
+    esac
+done
+
+[ -n "$theme_name" ] && [ -n "$theme_mode" ] || usage
+[ -x "$THEME_TOGGLE" ] || { echo "theme-toggle not found: $THEME_TOGGLE" >&2; exit 1; }
+
+exec "$THEME_TOGGLE" apply "$theme_name" "$theme_mode" "${extra[@]}"

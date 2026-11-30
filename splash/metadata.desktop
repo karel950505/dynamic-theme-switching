@@ -1,0 +1,15 @@
+[Desktop Entry]
+Name=Wallpaper Sync (Dynamic)
+Name[es]=Sincronización de fondo (dinámica)
+Comment=Dynamic splash screen generated from the current wallpaper
+Comment[es]=Pantalla de bienvenida dinámica generada desde el fondo actual
+Encoding=UTF-8
+Type=Service
+X-KDE-ServiceTypes=Plasma/LookAndFeel
+X-KDE-PluginInfo-Name=org.karel.wallpaperlocksync.splash
+X-KDE-PluginInfo-EnabledByDefault=false
+X-KDE-PluginInfo-Author=Karel
+X-KDE-PluginInfo-License=GPL-3.0
+X-KDE-PluginInfo-Version=1.0
+X-KDE-fallbackPackage=org.kde.breeze.desktop
+Hidden=true

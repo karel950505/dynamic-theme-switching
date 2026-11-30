@@ -1,0 +1,8 @@
+[Unit]
+Description=Apply full theme-toggle pipeline for external Global Theme changes
+After=plasma-plasmashell.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/theme-toggle-kcm-watch
+TimeoutStartSec=300

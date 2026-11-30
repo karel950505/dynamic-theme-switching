@@ -1,0 +1,9 @@
+--- a/contents/defaults
++++ b/contents/defaults
+@@ -1,5 +1,5 @@
+ [kcminputrc][Mouse]
+-cursorTheme=Apple-cursors
++cursorTheme=WhiteSur-cursors
+ 
+ [kdeglobals][General]
+ ColorScheme=MacVenturaLight

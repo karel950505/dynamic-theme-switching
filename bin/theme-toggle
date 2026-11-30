@@ -1,0 +1,2430 @@
+#!/usr/bin/env python3
+"""Switch the current Mac light/dark theme pair on KDE Plasma.
+
+The switch applies the paired Konsave profile, then applies the matching
+global theme for the live visual change. Wallpaper, lock screen, SDDM, and
+the dynamic splash are protected: the active wallpaper is switched to its
+matching light/dark sibling when available, otherwise it is preserved. The
+target profile wallpaper is used only when the active image is unavailable.
+qpdfview's default lightness inversion and session database follow the active
+light/dark theme so newly opened documents match the theme.
+
+A fixed-time schedule can switch between the current family's light and dark
+profiles through a systemd user timer.
+"""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
+from datetime import datetime, time as datetime_time, timedelta
+from pathlib import Path
+from typing import Any
+
+try:
+    import yaml
+except Exception as exc:  # pragma: no cover - yaml is present in this environment
+    print(f"theme-toggle: PyYAML is required: {exc}", file=sys.stderr)
+    sys.exit(2)
+
+HOME = Path.home()
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or (HOME / ".config"))
+STATE_HOME = Path(os.environ.get("XDG_STATE_HOME") or (HOME / ".local/state"))
+SHARE = Path(os.environ.get("XDG_DATA_HOME") or (HOME / ".local/share"))
+STATE = STATE_HOME / "theme-toggle"
+BACKUPS = STATE / "backups"
+LOG_FILE = STATE / "theme-toggle.log"
+LOCK_FILE = STATE / "toggle.lock"
+APPLIED_LF_FILE = STATE / "applied-lf"
+LAST_BACKUP_FILE = STATE / "last-backup"
+
+KONSAVE_PROFILES = CONFIG / "konsave" / "profiles"
+KDE_GLOBALS = CONFIG / "kdeglobals"
+KWINRC = CONFIG / "kwinrc"
+PLASMARC = CONFIG / "plasmarc"
+APPLETSRC = CONFIG / "plasma-org.kde.plasma.desktop-appletsrc"
+LOCKRC = CONFIG / "kscreenlockerrc"
+SPLASH = CONFIG / "ksplashrc"
+PLASMASHELLRC = CONFIG / "plasmashellrc"
+WALLPAPER_SYNC = HOME / ".local/bin/wallpaper-lock-sync"
+SYNC_FLAG = STATE_HOME / "wallpaper-lock-sync" / "enabled"
+SCHEDULE_CONFIG = Path(
+    os.environ.get("THEME_TOGGLE_SCHEDULE_CONFIG")
+    or (CONFIG / "theme-toggle" / "schedule.conf")
+)
+SYSTEMD_USER_DIR = Path(
+    os.environ.get("THEME_TOGGLE_SYSTEMD_USER_DIR")
+    or (CONFIG / "systemd" / "user")
+)
+SYSTEMCTL = os.environ.get("THEME_TOGGLE_SYSTEMCTL") or shutil.which("systemctl") or "systemctl"
+SCHEDULE_SERVICE = "theme-toggle-schedule.service"
+SCHEDULE_TIMER = "theme-toggle-schedule.timer"
+SCHEDULE_DEFAULT_LIGHT = "07:00"
+SCHEDULE_DEFAULT_DARK = "19:00"
+
+PROTECTED = {
+    "plasma-org.kde.plasma.desktop-appletsrc",
+    "kscreenlockerrc",
+    "ksplashrc",
+    "plasmashellrc",
+    "plasmarc",
+}
+
+KCMINPUTRC = CONFIG / "kcminputrc"
+KDEDEFAULTS = CONFIG / "kdedefaults"
+SDDM_THEMES = Path("/usr/share/sddm/themes")
+CURSOR_THEME = os.environ.get("THEME_TOGGLE_CURSOR") or "WhiteSur-cursors"
+ICON_DIRS = (HOME / ".icons", SHARE / "icons", Path("/usr/share/icons"))
+CURSOR_TOOL = shutil.which("plasma-apply-cursortheme") or "plasma-apply-cursortheme"
+
+# Only purely visual entries of a Konsave profile are applied. Shortcuts,
+# session, application and panel/wallpaper state are never overwritten.
+FILE_ENTRIES = {
+    "gtk-2.0",
+    "gtk-3.0",
+    "gtk-4.0",
+    "gtkrc",
+    "gtkrc-2.0",
+    "Kvantum",
+    "breezerc",
+    "oxygenrc",
+    "lightlyrc",
+}
+BACKUP_ONLY_PATHS = {
+    "kdeglobals": KDE_GLOBALS,
+    "kcminputrc": KCMINPUTRC,
+    "kwinrc": KWINRC,
+}
+DECORATION_GROUP = "org.kde.kdecoration2"
+
+PROTECTED_PATHS = {
+    "plasma-org.kde.plasma.desktop-appletsrc": APPLETSRC,
+    "kscreenlockerrc": LOCKRC,
+    "ksplashrc": SPLASH,
+    "plasmashellrc": PLASMASHELLRC,
+    "plasmarc": PLASMARC,
+}
+
+NO_PAIR_LFS = {
+    "com.github.vinceliuice.whitesur-alt",
+}
+
+LANDING_TILE_KEYS = (
+    ("light", "DefaultLightLookAndFeel"),
+    ("dark", "DefaultDarkLookAndFeel"),
+)
+
+FAMILIES: list[dict[str, Any]] = [
+    {
+        "name": "MacVentura",
+        "label": {"dark": "MacVentura Dark", "light": "MacVentura Light"},
+        "profiles": {"dark": "MacVentura-Dark", "light": "MacVentura-Light"},
+        "lf": {
+            "dark": "com.github.vinceliuice.MacVentura-Dark",
+            "light": "com.github.vinceliuice.MacVentura-Light",
+        },
+        "schemes": {"dark": "MacVenturaDark", "light": "MacVenturaLight"},
+    },
+    {
+        "name": "MacSonoma",
+        "label": {"dark": "MacSonoma Dark", "light": "MacSonoma Light"},
+        "profiles": {"dark": "MacSonoma-Dark", "light": "MacSonoma-Light"},
+        "lf": {
+            "dark": "com.github.vinceliuice.MacSonoma-Dark",
+            "light": "com.github.vinceliuice.MacSonoma-Light",
+        },
+        "schemes": {"dark": "MacSonomaDark", "light": "MacSonomaLight"},
+    },
+    {
+        "name": "MacTahoe",
+        "label": {"dark": "MacTahoe Dark", "light": "MacTahoe Light"},
+        "profiles": {"dark": "MacTahoe-Dark", "light": "MacTahoe-Light"},
+        "lf": {
+            "dark": "com.github.vinceliuice.MacTahoe-Dark",
+            "light": "com.github.vinceliuice.MacTahoe-Light",
+        },
+        "schemes": {"dark": "MacVenturaDark", "light": "MacVenturaLight"},
+    },
+    {
+        "name": "MacGoldenGate",
+        "label": {"dark": "MacGoldenGate Dark", "light": "MacGoldenGate Light"},
+        "profiles": {"dark": "MacGoldenGate-Dark", "light": "MacGoldenGate-Light"},
+        "lf": {
+            "dark": "com.github.vinceliuice.MacGoldenGate-Dark",
+            "light": "com.github.vinceliuice.MacGoldenGate-Light",
+        },
+        "schemes": {"dark": "MacVenturaDark", "light": "MacVenturaLight"},
+    },
+    {
+        "name": "MacMonterey",
+        "label": {"dark": "Monterey Dark", "light": "Monterey Light"},
+        "profiles": {"dark": "MacMonterey-Dark", "light": "MacMonterey-Light"},
+        "lf": {
+            "dark": "com.github.vinceliuice.Monterey-dark",
+            "light": "com.github.vinceliuice.Monterey",
+        },
+        "schemes": {"dark": "MontereyDark", "light": "Monterey"},
+    },
+    {
+        "name": "MacWhiteSur",
+        "label": {"dark": "WhiteSur Dark", "light": "WhiteSur Light"},
+        "profiles": {"dark": "MacWhiteSur-Dark", "light": "MacWhiteSur-Light"},
+        "lf": {
+            "dark": "com.github.vinceliuice.WhiteSur-dark",
+            "light": "com.github.vinceliuice.WhiteSur",
+        },
+        "schemes": {"dark": "WhiteSurDark", "light": "WhiteSur"},
+    },
+]
+
+KREAD = shutil.which("kreadconfig6") or shutil.which("kreadconfig5") or "kreadconfig5"
+KWRITE = shutil.which("kwriteconfig6") or shutil.which("kwriteconfig5") or "kwriteconfig5"
+QDBUS = shutil.which("qdbus6") or shutil.which("qdbus") or "qdbus"
+QPDFVIEW_CONFIG = CONFIG / "qpdfview" / "qpdfview.conf"
+LF_TOOL = (
+    shutil.which("plasma-apply-lookandfeel")
+    or shutil.which("lookandfeeltool")
+    or "plasma-apply-lookandfeel"
+)
+DESKTOP_THEME_TOOL = (
+    shutil.which("plasma-apply-desktoptheme") or "plasma-apply-desktoptheme"
+)
+
+
+class ThemeError(RuntimeError):
+    pass
+
+
+def log(message: str) -> None:
+    STATE.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    line = f"{stamp} {message}\n"
+    try:
+        with LOG_FILE.open("a", encoding="utf-8") as handle:
+            handle.write(line)
+        if LOG_FILE.stat().st_size > 120_000:
+            lines = LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
+            LOG_FILE.write_text("\n".join(lines[-600:]) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def run(
+    cmd: list[str],
+    *,
+    check: bool = False,
+    timeout: int = 90,
+    quiet: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    shown = " ".join(str(part) for part in cmd)
+    if not quiet:
+        log(f"run: {shown}")
+    try:
+        proc = subprocess.run(
+            [str(part) for part in cmd],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+    except Exception as exc:
+        log(f"run failed: {shown}: {exc}")
+        raise
+
+    if not quiet:
+        if proc.stdout.strip():
+            log(f"stdout: {proc.stdout.strip()[:4000]}")
+        if proc.stderr.strip():
+            log(f"stderr: {proc.stderr.strip()[:4000]}")
+    if check and proc.returncode != 0:
+        raise ThemeError(
+            f"Command failed ({proc.returncode}): {shown}\n{proc.stderr.strip()}"
+        )
+    return proc
+
+
+def kread(path: Path, *groups: str, key: str) -> str:
+    cmd = [KREAD, "--file", str(path)]
+    for group in groups:
+        cmd.extend(["--group", group])
+    cmd.extend(["--key", key])
+    proc = run(cmd, quiet=True)
+    return proc.stdout.strip()
+
+
+def kwrite(path: Path, *groups: str, key: str, value: str) -> None:
+    cmd = [KWRITE, "--file", str(path)]
+    for group in groups:
+        cmd.extend(["--group", group])
+    cmd.extend(["--key", key, value])
+    run(cmd, check=True)
+
+
+def mark_applied(lf_id: str) -> None:
+    """Record the look-and-feel whose full theme-toggle pipeline has settled."""
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        value = str(lf_id or "").strip()
+        if not value:
+            return
+        tmp = APPLIED_LF_FILE.with_suffix(".tmp")
+        tmp.write_text(value + "\n", encoding="utf-8")
+        os.replace(tmp, APPLIED_LF_FILE)
+    except Exception as exc:
+        log(f"could not record applied global theme: {exc}")
+
+
+def update_landing_page_tiles(family: dict[str, Any]) -> None:
+    for variant, key in LANDING_TILE_KEYS:
+        value = str(family["lf"][variant])
+        if kread(KDE_GLOBALS, "KDE", key=key).lower() == value.lower():
+            continue
+        kwrite(KDE_GLOBALS, "KDE", key=key, value=value)
+        log(f"landing page {variant} tile: {value}")
+
+
+def notify(title: str, body: str, urgency: str = "normal") -> None:
+    if os.environ.get("THEME_TOGGLE_NO_NOTIFY") == "1":
+        return
+    icon = "preferences-desktop-theme"
+    if urgency == "critical":
+        icon = "dialog-warning"
+    if shutil.which("notify-send"):
+        run(
+            [
+                "notify-send",
+                "-a",
+                "Theme Toggle",
+                "-u",
+                urgency,
+                "-i",
+                icon,
+                title,
+                body,
+            ],
+            quiet=True,
+        )
+    elif shutil.which("kdialog"):
+        run(["kdialog", "--passivepopup", body, "5", "--title", title], quiet=True)
+
+
+def sha256(path: Path) -> str:
+    if not path.exists():
+        return ""
+    digest = hashlib.sha256()
+    if path.is_dir():
+        for item in sorted(path.rglob("*")):
+            if item.is_file():
+                digest.update(str(item.relative_to(path)).encode())
+                digest.update(b"\0")
+                digest.update(item.read_bytes())
+    else:
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def files_identical(src: Path, dst: Path) -> bool:
+    try:
+        if dst.is_symlink() or not dst.is_file() or src.is_dir():
+            return False
+        if src.stat().st_size != dst.stat().st_size:
+            return False
+        return src.read_bytes() == dst.read_bytes()
+    except OSError:
+        return False
+
+
+def atomic_copy_file(src: Path, dst: Path) -> None:
+    if files_identical(src, dst):
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + f".theme-toggle.{os.getpid()}.tmp")
+    try:
+        shutil.copy2(src, tmp, follow_symlinks=True)
+        os.replace(tmp, dst)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except Exception:
+                pass
+
+
+def merge_tree(src: Path, dst: Path) -> None:
+    dst.mkdir(parents=True, exist_ok=True)
+    for root, dirs, files in os.walk(src):
+        root_path = Path(root)
+        rel = root_path.relative_to(src)
+        target_dir = dst if rel == Path(".") else dst / rel
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for name in dirs:
+            (target_dir / name).mkdir(parents=True, exist_ok=True)
+        for name in files:
+            atomic_copy_file(root_path / name, target_dir / name)
+
+
+def copy_entry(src: Path, dst: Path) -> None:
+    if src.is_dir():
+        merge_tree(src, dst)
+    else:
+        atomic_copy_file(src, dst)
+
+
+def remove_path(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink(missing_ok=True)
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def backup_entry(src: Path, dst: Path) -> bool:
+    if not (src.exists() or src.is_symlink()):
+        return False
+    if src.is_dir() and not src.is_symlink():
+        merge_tree(src, dst)
+    else:
+        atomic_copy_file(src, dst)
+    return True
+
+
+def restore_entry(dst: Path, backup: Path, existed: bool) -> None:
+    if not existed:
+        remove_path(dst)
+        return
+    remove_path(dst)
+    if backup.is_dir():
+        merge_tree(backup, dst)
+    else:
+        atomic_copy_file(backup, dst)
+
+
+def expand_location(location: str) -> Path:
+    value = location
+    value = value.replace("$CONFIG_DIR", str(CONFIG))
+    value = value.replace("$SHARE_DIR", str(SHARE))
+    value = value.replace("$BIN_DIR", str(HOME / ".local/bin"))
+    value = value.replace("$HOME", str(HOME))
+    return Path(value)
+
+
+def load_profile(profile_name: str) -> tuple[Path, dict[str, Any]]:
+    profile_dir = KONSAVE_PROFILES / profile_name
+    conf_file = profile_dir / "conf.yaml"
+    if not conf_file.is_file():
+        raise ThemeError(f"Konsave profile not found: {profile_name}")
+    data = yaml.safe_load(conf_file.read_text(encoding="utf-8")) or {}
+    sections = data.get("save") or {}
+    if not isinstance(sections, dict) or not sections:
+        raise ThemeError(f"Profile has no save sections: {profile_name}")
+    return profile_dir, sections
+
+
+def lf_installed(lf_id: str) -> bool:
+    return lf_defaults_path(lf_id) is not None
+
+
+def lf_defaults_path(lf_id: str) -> Path | None:
+    for base in (
+        SHARE / "plasma/look-and-feel",
+        Path("/usr/share/plasma/look-and-feel"),
+    ):
+        candidate = base / lf_id / "contents" / "defaults"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def current_info() -> dict[str, Any]:
+    lf = kread(KDE_GLOBALS, "KDE", key="LookAndFeelPackage")
+    lf_lower = lf.lower()
+    if lf_lower in NO_PAIR_LFS:
+        raise ThemeError(
+            "The current global theme has no light/dark pair: "
+            f"{lf or '<unknown>'}"
+        )
+
+    for family in FAMILIES:
+        for variant, candidate in family["lf"].items():
+            if lf_lower == candidate.lower():
+                return {
+                    "family": family,
+                    "variant": variant,
+                    "lf": candidate,
+                    "profile": family["profiles"][variant],
+                    "source": "LookAndFeelPackage",
+                }
+
+    scheme = kread(KDE_GLOBALS, "General", key="ColorScheme").lower()
+    for family in FAMILIES:
+        for variant, candidate in family["schemes"].items():
+            if scheme == candidate.lower():
+                return {
+                    "family": family,
+                    "variant": variant,
+                    "lf": family["lf"][variant],
+                    "profile": family["profiles"][variant],
+                    "source": "ColorScheme",
+                }
+
+    raise ThemeError(
+        "Current global theme/color scheme is not a supported light/dark pair: "
+        f"{lf or '<unknown>'} / {scheme or '<unknown>'}"
+    )
+
+
+def target_info(current: dict[str, Any], requested: str | None = None) -> dict[str, Any]:
+    variant = requested or ("light" if current["variant"] == "dark" else "dark")
+    family = current["family"]
+    return {
+        "family": family,
+        "variant": variant,
+        "lf": family["lf"][variant],
+        "profile": family["profiles"][variant],
+        "label": family["label"][variant],
+    }
+
+
+def family_by_name(name: str) -> dict[str, Any]:
+    wanted = re.sub(r"[\s_-]+", "", name).lower()
+    for family in FAMILIES:
+        full = str(family["name"]).lower()
+        if wanted in {full, full.removeprefix("mac")}:
+            return family
+    raise ThemeError(
+        f"Unknown theme family {name!r}; expected one of: "
+        + ", ".join(str(item["name"]) for item in FAMILIES)
+    )
+
+
+def target_for_lf(lf_id: str) -> dict[str, Any]:
+    """Resolve an installed Global Theme ID to a supported light/dark pair."""
+    wanted = str(lf_id or "").strip().lower()
+    for family in FAMILIES:
+        for variant, candidate in family["lf"].items():
+            if wanted == str(candidate).lower():
+                return {
+                    "family": family,
+                    "variant": variant,
+                    "lf": candidate,
+                    "profile": family["profiles"][variant],
+                    "label": family["label"][variant],
+                }
+    raise ThemeError(
+        f"Unsupported global theme {lf_id or '<unknown>'!r}; expected one of: "
+        + ", ".join(
+            str(family["lf"][variant])
+            for family in FAMILIES
+            for variant in ("dark", "light")
+        )
+    )
+
+
+def explicit_target(family_name: str, mode: str) -> dict[str, Any]:
+    family = family_by_name(family_name)
+    wanted = mode.strip().lower()
+    if wanted == "alt":
+        if family["name"] != "MacWhiteSur":
+            raise ThemeError("The Alt mode only exists for MacWhiteSur")
+        return {
+            "family": family,
+            "variant": "light",
+            "lf": "com.github.vinceliuice.WhiteSur-alt",
+            "profile": "MacWhiteSur-Alt",
+            "label": "WhiteSur Alt",
+        }
+    if wanted not in {"light", "dark"}:
+        raise ThemeError(f"Unknown theme mode {mode!r}; expected Light, Dark or Alt")
+    return {
+        "family": family,
+        "variant": wanted,
+        "lf": family["lf"][wanted],
+        "profile": family["profiles"][wanted],
+        "label": family["label"][wanted],
+    }
+
+
+def current_or_unknown(target: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return current_info()
+    except ThemeError:
+        lf = kread(KDE_GLOBALS, "KDE", key="LookAndFeelPackage")
+        return {
+            "family": target["family"],
+            "variant": "unknown",
+            "lf": lf,
+            "profile": "",
+            "source": "unpaired",
+        }
+
+
+def current_label(current: dict[str, Any]) -> str:
+    labels = current["family"]["label"]
+    return str(labels.get(current["variant"]) or current.get("lf") or "unknown")
+
+
+def sddm_theme_for(target: dict[str, Any]) -> str:
+    name = str(target["profile"])
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name) and (SDDM_THEMES / name).is_dir():
+        return name
+    return ""
+
+
+def normalize_schedule_time(value: str, label: str) -> str:
+    match = re.fullmatch(r"\s*([01]?\d|2[0-3]):([0-5]\d)\s*", value or "")
+    if match is None:
+        raise ThemeError(f"Invalid {label} time {value!r}; expected HH:MM")
+    return f"{int(match.group(1)):02d}:{match.group(2)}"
+
+
+def read_schedule() -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "enabled": False,
+        "light": SCHEDULE_DEFAULT_LIGHT,
+        "dark": SCHEDULE_DEFAULT_DARK,
+    }
+    if not SCHEDULE_CONFIG.is_file():
+        return data
+    parser = configparser.RawConfigParser(strict=False, interpolation=None)
+    parser.optionxform = str
+    try:
+        parser.read(SCHEDULE_CONFIG, encoding="utf-8")
+    except (OSError, configparser.Error) as exc:
+        raise ThemeError(f"Could not read schedule config: {exc}") from exc
+    enabled = parser.get("schedule", "enabled", fallback="false")
+    data["enabled"] = enabled.strip().lower() in {"1", "true", "yes", "on"}
+    data["light"] = parser.get(
+        "schedule", "light", fallback=SCHEDULE_DEFAULT_LIGHT
+    ).strip()
+    data["dark"] = parser.get(
+        "schedule", "dark", fallback=SCHEDULE_DEFAULT_DARK
+    ).strip()
+    return data
+
+
+def write_schedule(enabled: bool, light: str, dark: str) -> None:
+    light = normalize_schedule_time(light, "light")
+    dark = normalize_schedule_time(dark, "dark")
+    if light == dark:
+        raise ThemeError("Light and dark schedule times must differ")
+    SCHEDULE_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SCHEDULE_CONFIG.with_name(SCHEDULE_CONFIG.name + ".tmp")
+    tmp.write_text(
+        "[schedule]\n"
+        f"enabled={'true' if enabled else 'false'}\n"
+        f"light={light}\n"
+        f"dark={dark}\n",
+        encoding="utf-8",
+    )
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, SCHEDULE_CONFIG)
+
+
+def schedule_times(data: dict[str, Any] | None = None) -> tuple[datetime_time, datetime_time]:
+    data = data or read_schedule()
+    light = normalize_schedule_time(str(data["light"]), "light")
+    dark = normalize_schedule_time(str(data["dark"]), "dark")
+    if light == dark:
+        raise ThemeError("Light and dark schedule times must differ")
+    return (
+        datetime.strptime(light, "%H:%M").time(),
+        datetime.strptime(dark, "%H:%M").time(),
+    )
+
+
+def scheduled_variant(
+    light: datetime_time,
+    dark: datetime_time,
+    now: datetime | None = None,
+) -> str:
+    current = now or datetime.now().astimezone()
+    current_time = current.timetz().replace(tzinfo=None)
+    if light < dark:
+        return "light" if light <= current_time < dark else "dark"
+    return "light" if current_time >= light or current_time < dark else "dark"
+
+
+def next_schedule_transition(
+    light: datetime_time,
+    dark: datetime_time,
+    now: datetime | None = None,
+) -> tuple[datetime, str]:
+    current = now or datetime.now().astimezone()
+    if current.tzinfo is None:
+        current = current.astimezone()
+    events: list[tuple[datetime, str]] = []
+    for days in (0, 1):
+        day = (current + timedelta(days=days)).date()
+        for variant, event_time in (("light", light), ("dark", dark)):
+            candidate = datetime.combine(day, event_time).astimezone()
+            if candidate > current:
+                events.append((candidate, variant))
+    return min(events, key=lambda item: item[0])
+
+
+def schedule_timer_unit(light: str, dark: str) -> str:
+    return (
+        "[Unit]\n"
+        "Description=Run scheduled light/dark theme transitions\n"
+        "\n"
+        "[Timer]\n"
+        f"OnCalendar=*-*-* {light}:00\n"
+        f"OnCalendar=*-*-* {dark}:00\n"
+        "Persistent=true\n"
+        "AccuracySec=1min\n"
+        f"Unit={SCHEDULE_SERVICE}\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=timers.target\n"
+    )
+
+
+def schedule_service_unit() -> str:
+    return (
+        "[Unit]\n"
+        "Description=Apply scheduled light/dark theme\n"
+        "After=plasma-plasmashell.service\n"
+        "\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "ExecStart=%h/.local/bin/theme-toggle schedule apply\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def write_schedule_units(light: str, dark: str) -> None:
+    SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+    service = SYSTEMD_USER_DIR / SCHEDULE_SERVICE
+    timer = SYSTEMD_USER_DIR / SCHEDULE_TIMER
+    service.write_text(schedule_service_unit(), encoding="utf-8")
+    timer.write_text(schedule_timer_unit(light, dark), encoding="utf-8")
+    os.chmod(service, 0o644)
+    os.chmod(timer, 0o644)
+
+
+def schedule_timer_active() -> bool:
+    if not SYSTEMCTL:
+        return False
+    try:
+        proc = run(
+            [SYSTEMCTL, "--user", "is-active", "--quiet", SCHEDULE_TIMER],
+            quiet=True,
+            timeout=15,
+        )
+    except Exception:
+        return False
+    return proc.returncode == 0
+
+
+def install_schedule_timer(light: str, dark: str) -> None:
+    write_schedule_units(light, dark)
+    run([SYSTEMCTL, "--user", "daemon-reload"], check=True, timeout=30)
+    run([SYSTEMCTL, "--user", "enable", SCHEDULE_TIMER], check=True, timeout=30)
+    run([SYSTEMCTL, "--user", "restart", SCHEDULE_TIMER], check=True, timeout=30)
+
+
+def disable_schedule_timer() -> None:
+    if not SYSTEMCTL:
+        return
+    proc = run(
+        [SYSTEMCTL, "--user", "disable", "--now", SCHEDULE_TIMER],
+        quiet=True,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        log(f"could not disable {SCHEDULE_TIMER}: {proc.stderr.strip()}")
+
+
+def apply_schedule() -> int:
+    data = read_schedule()
+    if not data["enabled"]:
+        log("scheduled switch skipped: schedule disabled")
+        return 0
+    try:
+        light, dark = schedule_times(data)
+    except ThemeError as exc:
+        log(f"scheduled switch failed: {exc}")
+        notify("Scheduled theme switch failed", str(exc), "critical")
+        return 1
+    target = scheduled_variant(light, dark)
+    try:
+        current = current_info()
+    except ThemeError as exc:
+        log(f"scheduled switch failed: {exc}")
+        notify("Scheduled theme switch failed", str(exc), "critical")
+        return 1
+    if current["variant"] == target:
+        log(f"scheduled switch skipped: already using {target}")
+        sync_qpdfview(target)
+        return 0
+    log(f"scheduled switch: {current['variant']} -> {target}")
+    return switch(target, dry_run=False, no_notify=False, notify_success=False)
+
+
+def sddm_state() -> dict[str, str]:
+    theme = ""
+    conf_files = [Path("/etc/sddm.conf")]
+    conf_dir = Path("/etc/sddm.conf.d")
+    if conf_dir.is_dir():
+        conf_files.extend(sorted(conf_dir.glob("*.conf")))
+    for conf in conf_files:
+        if conf.is_file():
+            value = kread(conf, "Theme", key="Current")
+            if value:
+                theme = value
+    background = ""
+    if theme:
+        user_conf = Path("/usr/share/sddm/themes") / theme / "theme.conf.user"
+        background = kread(user_conf, "General", key="background")
+    return {"theme": theme, "background": background}
+
+
+def wallpaper_query() -> dict[str, str]:
+    script = """
+var ds = desktops();
+if (ds.length === 0) {
+    print("TT_ERROR=no-desktop\\n");
+} else {
+    var d = ds[0];
+    d.currentConfigGroup = ["Wallpaper", d.wallpaperPlugin, "General"];
+    print("TT_PLUGIN=" + d.wallpaperPlugin + "\\n");
+    print("TT_IMAGE=" + d.readConfig("Image") + "\\n");
+    print("TT_PREVIEW=" + d.readConfig("PreviewImage") + "\\n");
+}
+"""
+    proc = run(
+        [
+            QDBUS,
+            "org.kde.plasmashell",
+            "/PlasmaShell",
+            "org.kde.PlasmaShell.evaluateScript",
+            script,
+        ],
+        timeout=15,
+        quiet=True,
+    )
+    info: dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if key.startswith("TT_"):
+            info[key[3:].lower()] = value.strip()
+    return info
+
+
+def split_url(value: str) -> tuple[str, str]:
+    if value.startswith("file://"):
+        return "file://", urllib.parse.unquote(value[7:])
+    return "", value
+
+
+def join_url(prefix: str, path: str) -> str:
+    return prefix + path
+
+
+def wallpaper_package_dir(value: str) -> str | None:
+    """Return the root of a valid Plasma image wallpaper package."""
+    if not value or value == "null":
+        return None
+    prefix, raw_path = split_url(value)
+    if not raw_path:
+        return None
+    path = Path(raw_path)
+    if path.is_dir():
+        start = path
+    elif path.is_file():
+        start = path.parent
+    else:
+        return None
+    for candidate in (start, *start.parents):
+        if (
+            (candidate / "contents" / "images").is_dir()
+            and (
+                (candidate / "metadata.json").is_file()
+                or (candidate / "metadata.desktop").is_file()
+            )
+        ):
+            return join_url(prefix, str(candidate))
+    return None
+
+
+def sibling_image(value: str, target_variant: str) -> str | None:
+    if not value or value == "null":
+        return None
+    prefix, path = split_url(value)
+    if not path:
+        return None
+
+    candidates: list[str] = []
+    if target_variant == "light":
+        candidates.append(path.replace("/images_dark/", "/images/"))
+        name = Path(path).name
+        for old, new in (("_dark", "_light"), ("-dark", "-light"), ("_Dark", "_Light")):
+            if old in name:
+                candidates.append(str(Path(path).with_name(name.replace(old, new))))
+    else:
+        candidates.append(path.replace("/images/", "/images_dark/"))
+        name = Path(path).name
+        for old, new in (("_light", "_dark"), ("-light", "-dark"), ("_Light", "_Dark")):
+            if old in name:
+                candidates.append(str(Path(path).with_name(name.replace(old, new))))
+
+    seen: set[str] = set()
+    for candidate in candidates:
+        if candidate in seen or candidate == path:
+            continue
+        seen.add(candidate)
+        if os.path.exists(candidate):
+            return join_url(prefix, candidate)
+    return None
+
+
+def largest_image(root: Path) -> Path | None:
+    if not root.is_dir():
+        return None
+    images: list[Path] = []
+    for path in root.rglob("*"):
+        if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
+            images.append(path)
+    if not images:
+        return None
+    return max(images, key=lambda path: path.stat().st_size)
+
+
+def variant_wallpaper(value: str, variant: str) -> str | None:
+    if not value or value == "null":
+        return None
+    prefix, raw_path = split_url(value)
+    if not raw_path:
+        return None
+    path = Path(raw_path)
+    if path.is_dir():
+        names = (
+            ["contents/images_dark", "images_dark", "contents/images", "images"]
+            if variant == "dark"
+            else ["contents/images", "images", "contents/images_dark", "images_dark"]
+        )
+        for name in names:
+            image = largest_image(path / name)
+            if image is not None:
+                return join_url(prefix, str(image))
+        image = largest_image(path)
+        if image is not None:
+            return join_url(prefix, str(image))
+        return value
+    if path.is_file():
+        return sibling_image(value, variant) or value
+    return value
+
+
+def desktop_wallpaper_value(value: str, variant: str) -> str | None:
+    """Keep a wallpaper package as a package so Plasma can pick its variant."""
+    package = wallpaper_package_dir(value)
+    if package:
+        return package
+    return variant_wallpaper(value, variant)
+
+
+def profile_appletsrc_wallpaper(path: Path) -> str:
+    if not path.is_file():
+        return ""
+    parser = configparser.RawConfigParser(strict=False, interpolation=None)
+    parser.optionxform = str
+    try:
+        parser.read(path, encoding="utf-8")
+    except (OSError, configparser.Error):
+        return ""
+
+    for section in parser.sections():
+        match = re.fullmatch(r"Containments\]\[(\d+)\]", section)
+        if match is None:
+            continue
+        containment = match.group(1)
+        formfactor = parser.get(section, "formfactor", fallback="").strip()
+        plugin = parser.get(section, "wallpaperplugin", fallback="").strip()
+        if formfactor not in {"", "0"} or not plugin:
+            continue
+        for candidate in (plugin, "a2n.blur", "org.kde.image"):
+            image_section = (
+                f"Containments][{containment}][Wallpaper][{candidate}][General"
+            )
+            image = parser.get(image_section, "Image", fallback="").strip()
+            if image:
+                return image
+    return ""
+
+
+def profile_wallpaper_value(target: dict[str, Any]) -> str:
+    configs = KONSAVE_PROFILES / str(target["profile"]) / "configs"
+    value = profile_appletsrc_wallpaper(configs / APPLETSRC.name)
+    if not value:
+        value = kread(
+            configs / "kscreenlockerrc",
+            "Greeter",
+            "Wallpaper",
+            "org.kde.image",
+            "General",
+            key="Image",
+        )
+    return value
+
+
+def profile_wallpaper_image(target: dict[str, Any]) -> str | None:
+    return variant_wallpaper(
+        profile_wallpaper_value(target), str(target["variant"])
+    )
+
+
+def profile_wallpaper_desktop(target: dict[str, Any]) -> str | None:
+    return desktop_wallpaper_value(
+        profile_wallpaper_value(target), str(target["variant"])
+    )
+
+
+def family_wallpaper(target: dict[str, Any], plugin: str = "a2n.blur") -> str | None:
+    """The target theme's own wallpaper. Package roots are kept for the
+    Plasma image and a2n.blur plugins: Plasma's image backend selects
+    contents/images_dark itself when the color scheme is dark. Other plugins
+    get the concrete light/dark file."""
+    value = profile_wallpaper_value(target)
+    package = wallpaper_package_dir(value)
+    if package and plugin in {"a2n.blur", "org.kde.image"}:
+        return package
+    return profile_wallpaper_image(target)
+
+
+def theme_lock_image(target: dict[str, Any]) -> str:
+    """Concrete light/dark file of the theme's own wallpaper, for the lock screen."""
+    image = variant_wallpaper(profile_wallpaper_value(target), str(target["variant"]))
+    if not image:
+        return ""
+    _, raw = split_url(image)
+    return raw if raw and Path(raw).is_file() else ""
+
+
+def apply_theme_lock(target: dict[str, Any]) -> str:
+    image = theme_lock_image(target)
+    if not image:
+        log("theme has no lock screen image; leaving the lock screen as it is")
+        return ""
+    group = ("Greeter", "Wallpaper", "org.kde.image", "General")
+    kwrite(LOCKRC, "Greeter", key="WallpaperPlugin", value="org.kde.image")
+    kwrite(LOCKRC, *group, key="Image", value=image)
+    kwrite(LOCKRC, *group, key="PreviewImage", value="null")
+    log(f"lock screen: theme's own image {image}")
+    return image
+
+
+def wallpaper_transition(
+    active_image: str,
+    active_preview: str,
+    target: dict[str, Any],
+    family_changed: bool = False,
+    plugin: str = "a2n.blur",
+) -> dict[str, Any]:
+    if family_changed:
+        family_image = family_wallpaper(target, plugin)
+        if family_image:
+            return {
+                "image": family_image,
+                "preview": None,
+                "mode": "family",
+                "source": "theme family wallpaper",
+            }
+    active_package = wallpaper_package_dir(active_image)
+    if active_package and plugin in {"a2n.blur", "org.kde.image"}:
+        return {
+            "image": active_package,
+            "preview": None,
+            "mode": "package",
+            "source": "active wallpaper package",
+        }
+    sibling = sibling_image(active_image, str(target["variant"]))
+    if sibling:
+        return {
+            "image": sibling,
+            "preview": sibling_image(active_preview, str(target["variant"])),
+            "mode": "switch",
+            "source": "active sibling",
+        }
+    if active_image and active_image != "null":
+        preview = active_preview if active_preview not in {"", "null"} else None
+        return {
+            "image": active_image,
+            "preview": preview,
+            "mode": "preserve",
+            "source": "active wallpaper",
+        }
+    profile_image = (
+        profile_wallpaper_desktop(target)
+        if plugin in {"a2n.blur", "org.kde.image"}
+        else profile_wallpaper_image(target)
+    )
+    if profile_image:
+        return {
+            "image": profile_image,
+            "preview": None,
+            "mode": "profile-fallback",
+            "source": "profile fallback",
+        }
+    return {
+        "image": None,
+        "preview": None,
+        "mode": "none",
+        "source": "none",
+    }
+
+
+def active_wallpaper_image(image: str) -> str:
+    if not image or not WALLPAPER_SYNC.is_file():
+        return image
+    try:
+        proc = run(
+            [str(WALLPAPER_SYNC), "resolve", image],
+            quiet=True,
+            timeout=15,
+        )
+    except Exception:
+        return image
+    resolved = proc.stdout.strip()
+    return resolved if proc.returncode == 0 and resolved else image
+
+
+def write_wallpaper(image: str, preview: str | None) -> None:
+    lines = [
+        "var ds = desktops();",
+        "if (ds.length > 0) {",
+        "    var d = ds[0];",
+        '    d.currentConfigGroup = ["Wallpaper", d.wallpaperPlugin, "General"];',
+        f"    d.writeConfig(\"Image\", {json.dumps(image)});",
+        f"    d.writeConfig(\"PreviewImage\", {json.dumps(preview or 'null')});",
+        "}",
+    ]
+    script = "\n".join(lines)
+    run(
+        [
+            QDBUS,
+            "org.kde.plasmashell",
+            "/PlasmaShell",
+            "org.kde.PlasmaShell.evaluateScript",
+            script,
+        ],
+        timeout=15,
+        quiet=True,
+    )
+
+
+def sync_enabled() -> bool:
+    return SYNC_FLAG.exists()
+
+
+def start_wallpaper_sync(sddm_theme: str = "", cursor: str = "") -> None:
+    if not WALLPAPER_SYNC.is_file():
+        log(f"wallpaper sync missing: {WALLPAPER_SYNC}")
+        return
+    if splash_mode_get() == "theme":
+        if not sddm_theme:
+            return
+        log("theme surfaces: switching SDDM and restoring its own background")
+        cmd = [str(WALLPAPER_SYNC), "sddm-theme", sddm_theme]
+        if cursor:
+            cmd.append(cursor)
+        cmd.append("--reset-background")
+    elif sync_enabled():
+        cmd = [str(WALLPAPER_SYNC), "sync", "--from-toggle"]
+        if sddm_theme:
+            cmd += ["--sddm-theme", sddm_theme]
+        if cursor:
+            cmd += ["--cursor", cursor]
+    elif sddm_theme:
+        log("wallpaper sync disabled; only switching the SDDM theme")
+        cmd = [str(WALLPAPER_SYNC), "sddm-theme", sddm_theme]
+        if cursor:
+            cmd.append(cursor)
+    else:
+        log("wallpaper sync disabled; leaving lock/SDDM/splash untouched")
+        return
+    try:
+        subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        log(f"started wallpaper-lock-sync in background: {' '.join(cmd[1:])}")
+    except Exception as exc:
+        log(f"could not start wallpaper sync: {exc}")
+
+
+SURFACES_MODE_FILE = SYNC_FLAG.parent / "surfaces-mode"
+LEGACY_MODE_FILE = SYNC_FLAG.parent / "splash-mode"
+THEME_WALLPAPER_FILE = SYNC_FLAG.parent / "theme-wallpaper"
+
+
+def splash_mode_get() -> str:
+    for path in (SURFACES_MODE_FILE, LEGACY_MODE_FILE):
+        try:
+            return "theme" if path.read_text().strip() == "theme" else "synced"
+        except OSError:
+            continue
+    return "synced"
+
+
+def splash_mode_set(mode: str) -> None:
+    SURFACES_MODE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SURFACES_MODE_FILE.with_name(SURFACES_MODE_FILE.name + ".tmp")
+    tmp.write_text(mode + "\n")
+    os.replace(tmp, SURFACES_MODE_FILE)
+    LEGACY_MODE_FILE.unlink(missing_ok=True)
+    if mode != "theme":
+        THEME_WALLPAPER_FILE.unlink(missing_ok=True)
+
+
+def record_theme_wallpaper() -> None:
+    """Remember the wallpaper the theme set, so a manual change can resume sync."""
+    image = wallpaper_query().get("image", "")
+    if image and image != "null":
+        THEME_WALLPAPER_FILE.parent.mkdir(parents=True, exist_ok=True)
+        THEME_WALLPAPER_FILE.write_text(image + "\n")
+
+
+def lf_has_splash(lf_id: str) -> bool:
+    defaults = lf_defaults_path(lf_id)
+    return defaults is not None and (defaults.parent / "splash").is_dir()
+
+
+def apply_splash_choice(target: dict[str, Any], theme_surfaces: bool) -> str:
+    """Choose who owns the lock screen, SDDM background and welcome screen: the
+    applied theme ("theme") or the wallpaper sync ("synced")."""
+    mode = "theme" if theme_surfaces else "synced"
+    splash_mode_set(mode)
+    if mode == "theme":
+        if lf_has_splash(str(target["lf"])):
+            kwrite(SPLASH, "KSplash", key="Engine", value="KSplashQML")
+            kwrite(SPLASH, "KSplash", key="Theme", value=str(target["lf"]))
+            log(f"welcome screen: theme's own splash ({target['lf']})")
+        else:
+            log(f"{target['lf']} has no splash of its own; keeping the current one")
+    else:
+        log("welcome screen: wallpaper-synced splash")
+    return mode
+
+
+def cursor_installed(name: str) -> bool:
+    return bool(name) and any((base / name / "cursors").is_dir() for base in ICON_DIRS)
+
+
+def pick_cursor() -> str:
+    """Cursor theme to enforce: the configured one, else the live one if usable."""
+    if cursor_installed(CURSOR_THEME):
+        return CURSOR_THEME
+    live = kread(KCMINPUTRC, "Mouse", key="cursorTheme")
+    if cursor_installed(live):
+        return live
+    log(f"cursor theme not available, leaving cursor untouched: {CURSOR_THEME}")
+    return ""
+
+
+def live_cursor() -> str:
+    if not shutil.which("xrdb"):
+        return kread(KCMINPUTRC, "Mouse", key="cursorTheme")
+    proc = run(["xrdb", "-query"], quiet=True, timeout=10)
+    for line in proc.stdout.splitlines():
+        if line.startswith("Xcursor.theme:"):
+            return line.split(":", 1)[1].strip()
+    return kread(KCMINPUTRC, "Mouse", key="cursorTheme")
+
+
+def pin_cursor(name: str) -> None:
+    if not name:
+        return
+    run([CURSOR_TOOL, name], quiet=True, timeout=30)
+    if live_cursor() != name:
+        log(f"cursor not applied by {CURSOR_TOOL}; retrying")
+        run([CURSOR_TOOL, name], quiet=True, timeout=30)
+    if kread(KCMINPUTRC, "Mouse", key="cursorTheme") != name:
+        kwrite(KCMINPUTRC, "Mouse", key="cursorTheme", value=name)
+    defaults = KDEDEFAULTS / "kcminputrc"
+    if defaults.is_file() and kread(defaults, "Mouse", key="cursorTheme") != name:
+        kwrite(defaults, "Mouse", key="cursorTheme", value=name)
+    log(f"cursor theme pinned: {name} (live: {live_cursor()})")
+
+
+def gsettings_get(key: str) -> str:
+    proc = run(
+        ["gsettings", "get", "org.gnome.desktop.interface", key],
+        quiet=True,
+        timeout=10,
+    )
+    return proc.stdout.strip().strip("'")
+
+
+def gsettings_set(key: str, value: str) -> bool:
+    if gsettings_get(key) == value:
+        return False
+    run(
+        ["gsettings", "set", "org.gnome.desktop.interface", key, value],
+        quiet=True,
+        timeout=10,
+    )
+    return True
+
+
+def sync_gtk_live(profile_dir: Path, target: dict[str, Any], cursor: str) -> None:
+    """Tell running GTK applications about the new theme without restarts."""
+    if not shutil.which("gsettings"):
+        return
+    parser = configparser.RawConfigParser(strict=False, interpolation=None)
+    parser.optionxform = str
+    ini = profile_dir / "configs" / "gtk-3.0" / "settings.ini"
+    try:
+        parser.read(ini, encoding="utf-8")
+    except (OSError, configparser.Error):
+        return
+    section = "Settings"
+    gtk_theme = parser.get(section, "gtk-theme-name", fallback="").strip()
+    icon_theme = parser.get(section, "gtk-icon-theme-name", fallback="").strip()
+    changed_theme = False
+    if gtk_theme:
+        changed_theme = gsettings_set("gtk-theme", gtk_theme)
+    if icon_theme:
+        gsettings_set("icon-theme", icon_theme)
+    if cursor:
+        gsettings_set("cursor-theme", cursor)
+    gsettings_set(
+        "color-scheme", "prefer-dark" if target["variant"] == "dark" else "prefer-light"
+    )
+    if changed_theme and gtk_theme:
+        run(
+            [QDBUS, "org.kde.GtkConfig", "/GtkConfig", "setGtkTheme", gtk_theme],
+            quiet=True,
+            timeout=15,
+        )
+
+
+def qpdfview_invert_value() -> str:
+    if not QPDFVIEW_CONFIG.is_file():
+        return ""
+    try:
+        return (
+            kread(QPDFVIEW_CONFIG, "documentView", key="invertLightness")
+            .strip()
+            .lower()
+        )
+    except Exception:
+        return ""
+
+
+def write_qpdfview_setting(target: str) -> None:
+    path = QPDFVIEW_CONFIG
+    original = path.read_text(encoding="utf-8") if path.is_file() else ""
+    lines = original.splitlines()
+    header = "[documentView]"
+    start = next(
+        (index for index, line in enumerate(lines) if line.strip() == header),
+        None,
+    )
+    key = "invertLightness="
+    if start is None:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.extend([header, key + target])
+    else:
+        end = next(
+            (
+                index
+                for index in range(start + 1, len(lines))
+                if lines[index].lstrip().startswith("[")
+            ),
+            len(lines),
+        )
+        replaced = False
+        for index in range(start + 1, end):
+            if lines[index].lstrip().startswith(key):
+                lines[index] = key + target
+                replaced = True
+                break
+        if not replaced:
+            insert_at = end
+            while insert_at > start + 1 and not lines[insert_at - 1].strip():
+                insert_at -= 1
+            lines.insert(insert_at, key + target)
+    updated = "\n".join(lines) + "\n"
+    if updated == original:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".theme-toggle.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(updated, encoding="utf-8")
+        if path.exists():
+            shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+def persist_qpdfview_invert(variant: str, target: str) -> None:
+    try:
+        write_qpdfview_setting(target)
+        log(f"qpdfview: persisted {variant} inversion for the next start")
+    except Exception as exc:
+        log(f"qpdfview: could not persist inversion setting: {exc}")
+
+
+def sync_qpdfview_database(dark: bool) -> None:
+    db_path = SHARE / "qpdfview/qpdfview/database"
+    if not db_path.is_file():
+        return
+    import sqlite3
+
+    try:
+        con = sqlite3.connect(str(db_path))
+        cur = con.cursor()
+        if dark:
+            cur.execute("UPDATE tabs_v5 SET renderFlags = renderFlags | 32")
+            cur.execute("UPDATE perfilesettings_v4 SET renderFlags = renderFlags | 32")
+        else:
+            cur.execute("UPDATE tabs_v5 SET renderFlags = renderFlags & ~32")
+            cur.execute("UPDATE perfilesettings_v4 SET renderFlags = renderFlags & ~32")
+        con.commit()
+        con.close()
+        log(f"qpdfview: synced database renderFlags (dark={dark})")
+    except Exception as exc:
+        log(f"qpdfview: database sync failed: {exc}")
+
+
+def sync_qpdfview(variant: str, *, force: bool = False) -> None:
+    """Ensure newly opened documents and restored tabs match the active theme."""
+    if variant not in {"light", "dark"}:
+        return
+    if not shutil.which("qpdfview"):
+        return
+    dark = variant == "dark"
+    target = "true" if dark else "false"
+
+    persist_qpdfview_invert(variant, target)
+    sync_qpdfview_database(dark)
+
+
+def parse_ini_groups(text: str) -> tuple[list[str], dict[str, list[str]]]:
+    order: list[str] = []
+    groups: dict[str, list[str]] = {}
+    current: str | None = None
+    for line in text.splitlines():
+        if line.startswith("[") and line.rstrip().endswith("]"):
+            current = line.rstrip()
+            if current not in groups:
+                order.append(current)
+                groups[current] = []
+            continue
+        if current is not None:
+            groups[current].append(line)
+    return order, groups
+
+
+def merge_ini_group(src: Path, dst: Path, group: str) -> bool:
+    """Replace one INI group of dst with the one from src; True if dst changed."""
+    if not src.is_file() or not dst.is_file():
+        return False
+    header = f"[{group}]"
+    src_order, src_groups = parse_ini_groups(src.read_text(encoding="utf-8"))
+    if header not in src_groups:
+        return False
+    original = dst.read_text(encoding="utf-8")
+    order, groups = parse_ini_groups(original)
+    body = list(src_groups[header])
+    if header not in groups:
+        order.append(header)
+    groups[header] = body
+    pre: list[str] = []
+    for line in original.splitlines():
+        if line.startswith("["):
+            break
+        pre.append(line)
+    out = list(pre)
+    for name in order:
+        out.append(name)
+        out.extend(groups[name])
+    updated = "\n".join(out) + "\n"
+    if updated == original:
+        return False
+    tmp = dst.with_name(dst.name + f".theme-toggle.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(updated, encoding="utf-8")
+        shutil.copymode(dst, tmp)
+        os.replace(tmp, dst)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+    return True
+
+
+def verify_switch(target: dict[str, Any], cursor: str) -> None:
+    lf = kread(KDE_GLOBALS, "KDE", key="LookAndFeelPackage")
+    if lf.lower() != str(target["lf"]).lower():
+        log(f"verify: global theme is {lf!r}, expected {target['lf']!r}")
+    for variant, key in LANDING_TILE_KEYS:
+        expected = str(target["family"]["lf"][variant])
+        actual = kread(KDE_GLOBALS, "KDE", key=key)
+        if actual.lower() != expected.lower():
+            log(f"verify: landing page {variant} tile is {actual!r}, expected {expected!r}")
+    if cursor and live_cursor() != cursor:
+        log(f"verify: live cursor is {live_cursor()!r}, expected {cursor!r}; re-pinning")
+        pin_cursor(cursor)
+    plasma_theme = kread(PLASMARC, "Theme", key="name")
+    expected = lf_desktop_theme(str(target["lf"]))
+    if expected and plasma_theme != expected:
+        log(f"verify: desktop theme is {plasma_theme!r}, expected {expected!r}")
+
+
+def lf_desktop_theme(lf_id: str) -> str:
+    defaults = lf_defaults_path(lf_id)
+    if defaults is None:
+        return ""
+    return kread(defaults, "plasmarc", "Theme", key="name")
+
+
+def apply_look_and_feel(lf_id: str, cursor: str = "") -> None:
+    defaults = lf_defaults_path(lf_id)
+    if defaults is None:
+        raise ThemeError(f"Global theme is not installed: {lf_id}")
+    run([LF_TOOL, "--apply", lf_id], check=True, timeout=120)
+    pin_cursor(cursor)
+
+    desktop_theme = lf_desktop_theme(lf_id)
+    if not desktop_theme:
+        log(f"global theme has no desktop theme default: {lf_id}")
+        return
+    if kread(PLASMARC, "Theme", key="name") == desktop_theme:
+        return
+    log(f"persisting desktop theme: {desktop_theme}")
+    kwrite(PLASMARC, "Theme", key="name", value=desktop_theme)
+    run([DESKTOP_THEME_TOOL, desktop_theme], check=False, timeout=60)
+
+
+def kwin_reconfigure() -> bool:
+    for cmd in (
+        [QDBUS, "org.kde.KWin", "/KWin", "reconfigure"],
+        [QDBUS, "org.kde.KWin", "/KWin", "org.kde.KWin.reconfigure"],
+    ):
+        if run(cmd, quiet=True).returncode == 0:
+            log(f"KWin reconfigured via: {' '.join(cmd)}")
+            return True
+    log("KWin reconfigure failed; decoration may need a manual refresh")
+    return False
+
+
+def fix_kwin_decoration(profile_dir: Path) -> None:
+    source = profile_dir / "configs" / "kwinrc"
+    if not source.is_file():
+        log("profile has no kwinrc; leaving window decoration as-is")
+        return
+    if merge_ini_group(source, KWINRC, DECORATION_GROUP):
+        log("window decoration restored from the profile")
+        kwin_reconfigure()
+
+
+def make_manifest(
+    current: dict[str, Any],
+    target: dict[str, Any],
+    entries: list[dict[str, Any]],
+    protected: dict[str, Any],
+    plasmarc_wallpapers: str,
+    sddm_before: dict[str, str],
+    sddm_target: str = "",
+    splash_mode_before: str = "",
+    extra: dict[str, Any] | None = None,
+) -> Path:
+    BACKUPS.mkdir(parents=True, exist_ok=True)
+    name = time.strftime("%Y%m%d-%H%M%S")
+    backup_dir = BACKUPS / name
+    suffix = 1
+    while backup_dir.exists():
+        suffix += 1
+        backup_dir = BACKUPS / f"{name}-{suffix}"
+    backup_dir.mkdir(parents=True)
+    manifest = {
+        "version": 1,
+        "created": time.time(),
+        "from": {
+            "family": current["family"]["name"],
+            "variant": current["variant"],
+            "lf": current["lf"],
+            "profile": current["profile"],
+        },
+        "to": {
+            "family": target["family"]["name"],
+            "variant": target["variant"],
+            "lf": target["lf"],
+            "profile": target["profile"],
+            "label": target["label"],
+        },
+        "files": [],
+        "protected": {},
+        "plasmarc_wallpapers": plasmarc_wallpapers,
+        "sddm_before": sddm_before,
+        "sddm_target": sddm_target,
+        "splash_mode_before": splash_mode_before,
+    }
+    manifest.update(extra or {})
+
+    for item in entries:
+        src: Path = item["source"]
+        dst: Path = item["dest"]
+        backup = backup_dir / "files" / item["section"] / item["entry"]
+        existed = backup_entry(dst, backup)
+        manifest["files"].append(
+            {
+                "section": item["section"],
+                "entry": item["entry"],
+                "dest": str(dst),
+                "source": str(src),
+                "backup": str(backup),
+                "existed": existed,
+            }
+        )
+
+    for name, path in PROTECTED_PATHS.items():
+        backup = backup_dir / "protected" / name
+        existed = backup_entry(path, backup)
+        manifest["protected"][name] = {
+            "path": str(path),
+            "backup": str(backup),
+            "existed": existed,
+            "hash": sha256(path),
+        }
+
+    (backup_dir / "manifest.json").write_text(
+        json.dumps(manifest, indent=2), encoding="utf-8"
+    )
+    LAST_BACKUP_FILE.write_text(str(backup_dir), encoding="utf-8")
+    prune_backups()
+    return backup_dir
+
+
+def prune_backups(keep: int = 5) -> None:
+    if not BACKUPS.is_dir():
+        return
+    dirs = sorted(path for path in BACKUPS.iterdir() if path.is_dir())
+    for old in dirs[:-keep]:
+        try:
+            shutil.rmtree(old)
+        except Exception as exc:
+            log(f"could not prune backup {old}: {exc}")
+
+
+def load_manifest(path: Path) -> dict[str, Any]:
+    return json.loads((path / "manifest.json").read_text(encoding="utf-8"))
+
+
+def restore_manifest(manifest: dict[str, Any]) -> None:
+    for item in manifest.get("files", []):
+        restore_entry(
+            Path(item["dest"]), Path(item["backup"]), bool(item["existed"])
+        )
+    for item in manifest.get("protected", {}).values():
+        restore_entry(
+            Path(item["path"]), Path(item["backup"]), bool(item["existed"])
+        )
+    if manifest.get("splash_mode_before") in {"synced", "theme"}:
+        splash_mode_set(str(manifest["splash_mode_before"]))
+        recorded = manifest.get("theme_wallpaper_before") or ""
+        if manifest["splash_mode_before"] == "theme" and recorded:
+            THEME_WALLPAPER_FILE.write_text(str(recorded) + "\n")
+    before = manifest.get("wallpaper_before") or {}
+    if before.get("image") and before["image"] != "null":
+        try:
+            write_wallpaper(str(before["image"]), before.get("preview") or None)
+        except Exception as exc:
+            log(f"could not restore the previous wallpaper: {exc}")
+    plasmarc_wallpapers = manifest.get("plasmarc_wallpapers") or ""
+    if plasmarc_wallpapers:
+        kwrite(
+            PLASMARC,
+            "Wallpapers",
+            key="usersWallpapers",
+            value=plasmarc_wallpapers,
+        )
+
+
+def restore_sddm(manifest: dict[str, Any]) -> None:
+    """Hand the previous SDDM theme back after a rolled-back switch."""
+    before = str((manifest.get("sddm_before") or {}).get("theme") or "")
+    if not manifest.get("sddm_target") or not before:
+        return
+    start_wallpaper_sync(before, pick_cursor())
+
+
+def restore_latest() -> None:
+    if not BACKUPS.is_dir():
+        raise ThemeError("No backups available")
+    dirs = sorted(
+        (path for path in BACKUPS.iterdir() if (path / "manifest.json").is_file()),
+        key=lambda item: item.name,
+    )
+    if not dirs:
+        raise ThemeError("No backups available")
+    backup_dir = dirs[-1]
+    manifest = load_manifest(backup_dir)
+    restore_manifest(manifest)
+    previous_lf = (manifest.get("from") or {}).get("lf", "")
+    previous_variant = str((manifest.get("from") or {}).get("variant") or "")
+    previous_family = str((manifest.get("from") or {}).get("family") or "")
+    if previous_lf and lf_installed(previous_lf):
+        try:
+            apply_look_and_feel(previous_lf, pick_cursor())
+        except Exception as exc:
+            log(f"rollback L&F apply failed: {exc}")
+    if previous_family:
+        try:
+            update_landing_page_tiles(family_by_name(previous_family))
+        except (ThemeError, KeyError) as exc:
+            log(f"landing page tile rollback failed: {exc}")
+    sync_qpdfview(previous_variant, force=True)
+    kwin_reconfigure()
+    if manifest.get("sddm_target"):
+        restore_sddm(manifest)
+    else:
+        start_wallpaper_sync()
+    label = (manifest.get("from") or {}).get("variant", "previous theme")
+    notify(
+        "Theme restored",
+        f"Restored the {label} theme from {backup_dir.name}.",
+    )
+
+
+def acquire_lock():
+    STATE.mkdir(parents=True, exist_ok=True)
+    handle = LOCK_FILE.open("w", encoding="utf-8")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None
+    return handle
+
+
+def switch(
+    requested: str | None,
+    *,
+    dry_run: bool,
+    no_notify: bool,
+    notify_success: bool = True,
+    family: str | None = None,
+    keep_wallpaper: bool = False,
+    own_splash: bool = False,
+) -> int:
+    os.environ["THEME_TOGGLE_NO_NOTIFY"] = "1" if no_notify else "0"
+    lock = acquire_lock()
+    if lock is None:
+        notify("Theme Toggle", "A theme switch is already in progress.")
+        return 1
+
+    manifest: dict[str, Any] | None = None
+    backup_dir: Path | None = None
+    try:
+        if family:
+            target = explicit_target(family, requested or "")
+            current = current_or_unknown(target)
+        else:
+            current = current_info()
+            target = target_info(current, requested)
+        theme_surfaces = own_splash or not sync_enabled()
+        own_wallpaper = theme_surfaces and not keep_wallpaper
+        profile_dir, sections = load_profile(target["profile"])
+        sddm_theme = sddm_theme_for(target)
+        cursor = pick_cursor()
+
+        if not lf_installed(target["lf"]):
+            raise ThemeError(f"Global theme is not installed: {target['lf']}")
+
+        entries: list[dict[str, Any]] = []
+        for section, spec in sections.items():
+            if section != "configs":
+                continue
+            location = expand_location(str(spec.get("location", "")))
+            for entry in spec.get("entries") or []:
+                entry = str(entry)
+                if entry in PROTECTED or entry not in FILE_ENTRIES:
+                    continue
+                source = profile_dir / section / entry
+                if not source.exists():
+                    continue
+                entries.append(
+                    {
+                        "section": section,
+                        "entry": entry,
+                        "source": source,
+                        "dest": location / entry,
+                    }
+                )
+        for name, path in BACKUP_ONLY_PATHS.items():
+            entries.append(
+                {
+                    "section": "live",
+                    "entry": name,
+                    "source": path,
+                    "dest": path,
+                    "backup_only": True,
+                }
+            )
+
+        wallpaper_before = wallpaper_query()
+        image_before = wallpaper_before.get("image", "")
+        preview_before = wallpaper_before.get("preview", "")
+        transition = wallpaper_transition(
+            image_before,
+            preview_before,
+            target,
+            own_wallpaper,
+            wallpaper_before.get("plugin") or "a2n.blur",
+        )
+        image_after = transition["image"]
+        preview_after = transition["preview"]
+        wallpaper_mode = transition["mode"]
+        wallpaper_source = transition["source"]
+
+        plasmarc_wallpapers = kread(
+            PLASMARC, "Wallpapers", key="usersWallpapers"
+        )
+        sddm_before = sddm_state()
+
+        print(f"Current: {current_label(current)} ({current['lf']})")
+        print(f"Target:  {target['label']} ({target['lf']})")
+        print(f"Light tile: {target['family']['lf']['light']}")
+        print(f"Dark tile: {target['family']['lf']['dark']}")
+        print(f"Profile: {target['profile']}")
+        print(f"SDDM theme: {sddm_theme or '<none: left unchanged>'}")
+        print(f"Cursor: {cursor or '<unchanged>'}")
+        if theme_surfaces:
+            lock_preview = theme_lock_image(target)
+            print(
+                "Lock screen, SDDM background, welcome screen: the theme's own"
+                + (f" (lock: {lock_preview})" if lock_preview else "")
+            )
+        else:
+            print("Lock screen, SDDM background, welcome screen: synced to the wallpaper")
+        if wallpaper_mode == "family":
+            wallpaper_message = (
+                f"will use the theme's own wallpaper: {image_after}"
+            )
+        elif wallpaper_mode == "package":
+            wallpaper_message = (
+                f"will keep the wallpaper package and let Plasma choose its "
+                f"{target['variant']} image: {image_after}"
+            )
+        elif wallpaper_mode == "switch":
+            wallpaper_message = (
+                f"will switch to {image_after} ({wallpaper_source})"
+            )
+        elif wallpaper_mode == "preserve":
+            wallpaper_message = (
+                f"will preserve active wallpaper (no matching "
+                f"{target['variant']} variant): {image_after}"
+            )
+        elif wallpaper_mode == "profile-fallback":
+            wallpaper_message = (
+                f"active wallpaper unavailable; will use profile wallpaper: "
+                f"{image_after}"
+            )
+        else:
+            wallpaper_message = "will be preserved (no active or profile image)"
+        print("Wallpaper: " + wallpaper_message)
+        print("Applied files: " + ", ".join(sorted(FILE_ENTRIES)))
+        print("Protected: " + ", ".join(sorted(PROTECTED)))
+
+        if dry_run:
+            print("Dry run: no changes made.")
+            return 0
+
+        if str(current["lf"]).lower() == str(target["lf"]).lower() and not theme_surfaces:
+            update_landing_page_tiles(target["family"])
+            if sddm_theme and sddm_before.get("theme") != sddm_theme:
+                log(f"already using {target['lf']}; aligning SDDM to {sddm_theme}")
+                start_wallpaper_sync(sddm_theme, cursor)
+            sync_qpdfview(str(target["variant"]))
+            if notify_success:
+                notify("Theme Toggle", f"Already using {target['label']}.")
+            return 0
+
+        backup_dir = make_manifest(
+            current,
+            target,
+            entries,
+            {},
+            plasmarc_wallpapers,
+            sddm_before,
+            sddm_theme,
+            splash_mode_get(),
+            {
+                "wallpaper_before": {"image": image_before, "preview": preview_before},
+                "theme_wallpaper_before": (
+                    THEME_WALLPAPER_FILE.read_text().strip()
+                    if THEME_WALLPAPER_FILE.is_file()
+                    else ""
+                ),
+            },
+        )
+        manifest = load_manifest(backup_dir)
+        log(f"backup created: {backup_dir}")
+
+        log("applying the visual part of the Konsave profile")
+        copied = 0
+        for item in entries:
+            if item.get("backup_only"):
+                continue
+            copy_entry(Path(item["source"]), Path(item["dest"]))
+            copied += 1
+        log(f"applied {copied} visual profile entries")
+
+        log(f"applying global theme: {target['lf']}")
+        apply_look_and_feel(target["lf"], cursor)
+        update_landing_page_tiles(target["family"])
+
+        log("restoring the profile's window decoration")
+        fix_kwin_decoration(profile_dir)
+
+        current_wallpapers = kread(
+            PLASMARC, "Wallpapers", key="usersWallpapers"
+        )
+        if plasmarc_wallpapers and current_wallpapers != plasmarc_wallpapers:
+            log("restoring plasmarc usersWallpapers")
+            kwrite(
+                PLASMARC,
+                "Wallpapers",
+                key="usersWallpapers",
+                value=plasmarc_wallpapers,
+            )
+
+        splash_mode = apply_splash_choice(target, theme_surfaces)
+
+        for name, info in manifest.get("protected", {}).items():
+            if name == "plasmarc":
+                continue
+            if name == "ksplashrc" and splash_mode == "theme":
+                continue
+            if name == "kscreenlockerrc" and splash_mode == "theme":
+                continue
+            path = Path(info["path"])
+            new_hash = sha256(path)
+            if new_hash != info["hash"]:
+                log(f"protected file changed unexpectedly, restoring: {name}")
+                restore_entry(path, Path(info["backup"]), bool(info["existed"]))
+
+        if wallpaper_mode in {"switch", "family", "package"}:
+            if wallpaper_mode == "family":
+                log(f"switching wallpaper to the theme family package: {image_after}")
+                if str(image_after) != image_before:
+                    write_wallpaper(str(image_after), preview_after)
+            elif wallpaper_mode == "package":
+                if str(image_after) != image_before:
+                    log(f"normalizing wallpaper to package: {image_after}")
+                    write_wallpaper(str(image_after), preview_after)
+                else:
+                    log(f"preserving wallpaper package: {image_after}")
+            else:
+                log(f"switching wallpaper to matching variant: {image_after}")
+                if str(image_after) != image_before:
+                    write_wallpaper(str(image_after), preview_after)
+        elif wallpaper_mode == "preserve":
+            log(f"preserving active wallpaper (no matching variant): {image_after}")
+        elif wallpaper_mode == "profile-fallback":
+            log(f"active wallpaper unavailable; using profile wallpaper: {image_after}")
+            write_wallpaper(str(image_after), preview_after)
+        else:
+            log("wallpaper has no active or profile image; leaving it unchanged")
+
+        if splash_mode == "theme":
+            apply_theme_lock(target)
+            record_theme_wallpaper()
+
+        sync_gtk_live(profile_dir, target, cursor)
+        verify_switch(target, cursor)
+        sync_qpdfview(str(target["variant"]), force=True)
+
+        start_wallpaper_sync(sddm_theme, cursor)
+
+        if shutil.which("kbuildsycoca5"):
+            subprocess.Popen(
+                ["kbuildsycoca5", "--noincremental"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+
+        if splash_mode == "theme":
+            body = (
+                "Wallpaper, lock screen, SDDM login screen and welcome screen "
+                "now use the theme's own images."
+            )
+        elif wallpaper_mode == "package":
+            if sync_enabled():
+                body = (
+                    "Wallpaper package preserved; Plasma selects its matching "
+                    "light/dark image. Lock screen, SDDM, and splash are syncing "
+                    "in the background."
+                )
+            else:
+                body = (
+                    "Wallpaper package preserved; Plasma selects its matching "
+                    "light/dark image. Lock screen, SDDM, and splash were left "
+                    "unchanged."
+                )
+        elif wallpaper_mode in {"switch", "family"}:
+            if sync_enabled():
+                body = (
+                    f"Wallpaper changed to its matching {target['variant']} image. "
+                    "Lock screen, SDDM, and splash are syncing in the background."
+                )
+            else:
+                body = (
+                    f"Wallpaper changed to its matching {target['variant']} image. "
+                    "Lock screen, SDDM, and splash were left unchanged."
+                )
+        elif wallpaper_mode == "preserve":
+            if sync_enabled():
+                body = (
+                    f"Wallpaper preserved; no matching {target['variant']} variant "
+                    "was found. Lock screen, SDDM, and splash are syncing."
+                )
+            else:
+                body = (
+                    f"Wallpaper preserved; no matching {target['variant']} variant "
+                    "was found. Lock screen, SDDM, and splash were left unchanged."
+                )
+        elif wallpaper_mode == "profile-fallback":
+            if sync_enabled():
+                body = (
+                    "Active wallpaper was unavailable; the profile wallpaper was "
+                    "restored. Lock screen, SDDM, and splash are syncing."
+                )
+            else:
+                body = (
+                    "Active wallpaper was unavailable; the profile wallpaper was "
+                    "restored. Lock screen, SDDM, and splash were left unchanged."
+                )
+        elif sync_enabled():
+            body = (
+                f"The active {target['variant']} wallpaper image is syncing "
+                "to the lock screen, SDDM, and splash."
+            )
+        else:
+            body = "Wallpaper, lock screen, SDDM, and splash were preserved."
+
+        if notify_success:
+            notify(f"Theme switched to {target['label']}", body)
+        print(f"Switched to {target['label']}.")
+        return 0
+    except Exception as exc:
+        log(f"switch failed: {exc}")
+        print(f"theme-toggle: {exc}", file=sys.stderr)
+        notify("Theme switch failed", str(exc), "critical")
+        if backup_dir is not None:
+            try:
+                log(f"rolling back from {backup_dir}")
+                failed_manifest = load_manifest(backup_dir)
+                restore_manifest(failed_manifest)
+                previous_lf = str((failed_manifest.get("from") or {}).get("lf") or "")
+                previous_variant = str(
+                    (failed_manifest.get("from") or {}).get("variant") or ""
+                )
+                previous_family = str(
+                    (failed_manifest.get("from") or {}).get("family") or ""
+                )
+                if previous_lf and lf_installed(previous_lf):
+                    apply_look_and_feel(previous_lf, pick_cursor())
+                if previous_family:
+                    try:
+                        update_landing_page_tiles(family_by_name(previous_family))
+                    except (ThemeError, KeyError) as exc:
+                        log(f"landing page tile rollback failed: {exc}")
+                sync_qpdfview(previous_variant, force=True)
+                kwin_reconfigure()
+                if failed_manifest.get("sddm_target"):
+                    restore_sddm(failed_manifest)
+                else:
+                    start_wallpaper_sync()
+            except Exception as rollback_exc:
+                log(f"automatic rollback failed: {rollback_exc}")
+                notify(
+                    "Theme rollback failed",
+                    f"Automatic rollback failed: {rollback_exc}",
+                    "critical",
+                )
+        return 1
+    finally:
+        try:
+            mark_applied(kread(KDE_GLOBALS, "KDE", key="LookAndFeelPackage"))
+        except Exception:
+            pass
+        try:
+            lock.close()
+        except Exception:
+            pass
+
+
+def cmd_status(short: bool = False) -> int:
+    try:
+        current = current_info()
+    except ThemeError as exc:
+        print(f"Current: unknown ({exc})")
+        return 1
+
+    if short:
+        print(current["variant"])
+        return 0
+
+    target = target_info(current)
+    wallpaper = wallpaper_query()
+    image = wallpaper.get("image", "")
+    active_image = active_wallpaper_image(image)
+    sibling = wallpaper_package_dir(image) or sibling_image(image, target["variant"])
+    print(f"Current: {current['family']['label'][current['variant']]}")
+    print(f"Profile: {current['profile']}")
+    print(f"Global theme: {current['lf']}")
+    tiles = {
+        variant: kread(KDE_GLOBALS, "KDE", key=key)
+        for variant, key in LANDING_TILE_KEYS
+    }
+    print(f"Landing light tile: {tiles['light']}")
+    print(f"Landing dark tile: {tiles['dark']}")
+    print(f"Target: {target['label']}")
+    print(f"Target profile: {target['profile']}")
+    print(f"Target global theme: {target['lf']}")
+    print(f"Wallpaper plugin: {wallpaper.get('plugin', '<unknown>')}")
+    print(f"Wallpaper image: {image or '<unknown>'}")
+    print(f"Active wallpaper image: {active_image or '<unknown>'}")
+    print(f"Wallpaper sibling for target: {sibling or '<none>'}")
+    print(f"Wallpaper sync: {'on' if sync_enabled() else 'off'}")
+    print(
+        "Surfaces: "
+        + ("theme's own (lock, SDDM, welcome screen)" if splash_mode_get() == "theme" else "synced to the wallpaper")
+    )
+    print(f"Schedule: {schedule_status_label()}")
+    print(f"Log: {LOG_FILE}")
+    return 0
+
+
+def cmd_list() -> int:
+    for family in FAMILIES:
+        print(
+            f"{family['name']}: "
+            f"{family['profiles']['dark']} / {family['profiles']['light']}"
+        )
+    print("No pair: MacWhiteSur-Alt")
+    return 0
+
+
+def schedule_status_label() -> str:
+    try:
+        data = read_schedule()
+        light, dark = schedule_times(data)
+    except ThemeError as exc:
+        return f"invalid ({exc})"
+    light_text = light.strftime("%H:%M")
+    dark_text = dark.strftime("%H:%M")
+    if not data["enabled"]:
+        return f"off (light {light_text}, dark {dark_text})"
+    next_at, next_variant = next_schedule_transition(light, dark)
+    return (
+        f"on (light {light_text}, dark {dark_text}; "
+        f"next {next_variant} at {next_at.strftime('%Y-%m-%d %H:%M')})"
+    )
+
+
+def cmd_schedule_status(as_json: bool = False) -> int:
+    try:
+        data = read_schedule()
+    except ThemeError as exc:
+        if as_json:
+            print(json.dumps({"valid": False, "error": str(exc)}))
+        else:
+            print(f"Schedule: invalid ({exc})")
+        return 1
+    valid = True
+    error = ""
+    next_at: datetime | None = None
+    next_variant = ""
+    try:
+        light, dark = schedule_times(data)
+        next_at, next_variant = next_schedule_transition(light, dark)
+    except ThemeError as exc:
+        valid = False
+        error = str(exc)
+    timer_active = schedule_timer_active()
+    payload = {
+        "valid": valid,
+        "error": error,
+        "enabled": bool(data["enabled"]),
+        "light": data["light"],
+        "dark": data["dark"],
+        "next_at": next_at.isoformat(timespec="minutes") if next_at else "",
+        "next_variant": next_variant,
+        "timer_active": timer_active,
+    }
+    if as_json:
+        print(json.dumps(payload))
+        return 0 if valid else 1
+    print(f"Schedule: {'on' if data['enabled'] else 'off'}")
+    print(f"Light: {data['light']}")
+    print(f"Dark: {data['dark']}")
+    if valid and next_at is not None:
+        print(f"Next: {next_variant} at {next_at.strftime('%Y-%m-%d %H:%M')}")
+    if error:
+        print(f"Invalid: {error}")
+    print(f"Timer: {'active' if timer_active else 'inactive'}")
+    print(f"Config: {SCHEDULE_CONFIG}")
+    return 0 if valid else 1
+
+
+def cmd_schedule_enable() -> int:
+    return cmd_schedule_set(None, None, True)
+
+
+def cmd_schedule_disable() -> int:
+    try:
+        old = read_schedule()
+    except ThemeError:
+        old = {
+            "enabled": False,
+            "light": SCHEDULE_DEFAULT_LIGHT,
+            "dark": SCHEDULE_DEFAULT_DARK,
+        }
+    try:
+        light = normalize_schedule_time(str(old["light"]), "light")
+        dark = normalize_schedule_time(str(old["dark"]), "dark")
+        if light == dark:
+            raise ThemeError("Light and dark schedule times must differ")
+    except ThemeError:
+        light = SCHEDULE_DEFAULT_LIGHT
+        dark = SCHEDULE_DEFAULT_DARK
+    write_schedule(False, light, dark)
+    if old["enabled"] or schedule_timer_active():
+        disable_schedule_timer()
+    log("schedule disabled")
+    return 0
+
+
+def cmd_schedule_set(
+    light_arg: str | None, dark_arg: str | None, enable: bool | None
+) -> int:
+    old = read_schedule()
+    if enable is False:
+        try:
+            light = normalize_schedule_time(
+                light_arg if light_arg is not None else str(old["light"]), "light"
+            )
+        except ThemeError:
+            if light_arg is not None:
+                raise
+            light = SCHEDULE_DEFAULT_LIGHT
+        try:
+            dark = normalize_schedule_time(
+                dark_arg if dark_arg is not None else str(old["dark"]), "dark"
+            )
+        except ThemeError:
+            if dark_arg is not None:
+                raise
+            dark = SCHEDULE_DEFAULT_DARK
+    else:
+        light = normalize_schedule_time(light_arg or str(old["light"]), "light")
+        dark = normalize_schedule_time(dark_arg or str(old["dark"]), "dark")
+    if light == dark:
+        if enable is False and light_arg is None and dark_arg is None:
+            light = SCHEDULE_DEFAULT_LIGHT
+            dark = SCHEDULE_DEFAULT_DARK
+        else:
+            raise ThemeError("Light and dark schedule times must differ")
+    enabled = bool(old["enabled"]) if enable is None else enable
+    write_schedule(enabled, light, dark)
+    log(f"schedule updated: enabled={enabled} light={light} dark={dark}")
+    if not enabled:
+        if old["enabled"] or schedule_timer_active():
+            disable_schedule_timer()
+        return 0
+    try:
+        install_schedule_timer(light, dark)
+    except Exception:
+        log("schedule timer installation failed; restoring previous schedule")
+        write_schedule(
+            bool(old["enabled"]), str(old["light"]), str(old["dark"])
+        )
+        if old["enabled"]:
+            try:
+                install_schedule_timer(str(old["light"]), str(old["dark"]))
+            except Exception as rollback_exc:
+                log(f"schedule timer rollback failed: {rollback_exc}")
+        raise
+    return apply_schedule()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="theme-toggle")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_status = sub.add_parser("status", help="show current and target theme")
+    p_status.add_argument("--short", action="store_true", help="print only light/dark")
+
+    p_toggle = sub.add_parser("toggle", help="switch light <-> dark")
+    p_toggle.add_argument("--dry-run", action="store_true")
+    p_toggle.add_argument("--no-notify", action="store_true")
+
+    p_set = sub.add_parser("set", help="switch to a specific variant")
+    p_set.add_argument("variant", choices=["light", "dark"])
+    p_set.add_argument("--dry-run", action="store_true")
+    p_set.add_argument("--no-notify", action="store_true")
+
+    p_apply = sub.add_parser(
+        "apply", help="switch to a specific theme family and mode"
+    )
+    p_apply.add_argument("family", help="MacVentura, MacSonoma, MacTahoe, MacGoldenGate, MacMonterey, MacWhiteSur")
+    p_apply.add_argument("mode", help="Light, Dark or (MacWhiteSur only) Alt")
+    p_apply.add_argument("--dry-run", action="store_true")
+    p_apply.add_argument("--no-notify", action="store_true")
+    p_apply.add_argument(
+        "--keep-wallpaper",
+        action="store_true",
+        help="keep the active wallpaper even when the theme family changes",
+    )
+
+    p_apply_lf = sub.add_parser(
+        "apply-lf", help="apply the full pipeline for a Global Theme ID"
+    )
+    p_apply_lf.add_argument("lf_id", help="Global Theme plugin name")
+    p_apply_lf.add_argument("--dry-run", action="store_true")
+    p_apply_lf.add_argument("--no-notify", action="store_true")
+    p_apply_lf.add_argument(
+        "--keep-wallpaper",
+        action="store_true",
+        help="keep the active wallpaper even when the theme family changes",
+    )
+
+    sub.add_parser("resolve-lf", help="check whether a Global Theme ID is supported").add_argument(
+        "lf_id", help="Global Theme plugin name"
+    )
+
+    p_rollback = sub.add_parser("rollback", help="restore the latest backup")
+    p_rollback.add_argument("--no-notify", action="store_true")
+
+    sub.add_parser("list", help="list supported theme pairs")
+
+    p_schedule = sub.add_parser("schedule", help="manage scheduled light/dark switching")
+    schedule_sub = p_schedule.add_subparsers(
+        dest="schedule_command", required=True
+    )
+    p_sched_status = schedule_sub.add_parser("status", help="show schedule state")
+    p_sched_status.add_argument("--json", action="store_true")
+    schedule_sub.add_parser("enable", help="enable the schedule")
+    schedule_sub.add_parser("disable", help="disable the schedule")
+    schedule_sub.add_parser("apply", help="apply the schedule for the current time")
+    p_sched_set = schedule_sub.add_parser("set", help="set schedule times")
+    p_sched_set.add_argument("--light", metavar="HH:MM")
+    p_sched_set.add_argument("--dark", metavar="HH:MM")
+    schedule_enabled = p_sched_set.add_mutually_exclusive_group()
+    schedule_enabled.add_argument("--enable", action="store_true")
+    schedule_enabled.add_argument("--disable", action="store_true")
+
+    args = parser.parse_args(argv)
+
+    if args.command == "status":
+        return cmd_status(args.short)
+    if args.command == "list":
+        return cmd_list()
+    if args.command == "toggle":
+        return switch(None, dry_run=args.dry_run, no_notify=args.no_notify)
+    if args.command == "set":
+        return switch(args.variant, dry_run=args.dry_run, no_notify=args.no_notify)
+    if args.command == "apply":
+        try:
+            return switch(
+                args.mode,
+                dry_run=args.dry_run,
+                no_notify=args.no_notify,
+                family=args.family,
+                keep_wallpaper=args.keep_wallpaper,
+                own_splash=True,
+            )
+        except ThemeError as exc:
+            log(f"apply failed: {exc}")
+            print(f"theme-toggle: {exc}", file=sys.stderr)
+            return 1
+    if args.command == "resolve-lf":
+        try:
+            target = target_for_lf(args.lf_id)
+            print(f"{target['family']['name']} {target['variant']}")
+            return 0
+        except ThemeError as exc:
+            print(f"theme-toggle: {exc}", file=sys.stderr)
+            return 1
+    if args.command == "apply-lf":
+        try:
+            target = target_for_lf(args.lf_id)
+            return switch(
+                target["variant"],
+                dry_run=args.dry_run,
+                no_notify=args.no_notify,
+                family=str(target["family"]["name"]),
+                keep_wallpaper=args.keep_wallpaper,
+                own_splash=True,
+            )
+        except ThemeError as exc:
+            log(f"apply-lf failed: {exc}")
+            print(f"theme-toggle: {exc}", file=sys.stderr)
+            return 1
+    if args.command == "schedule":
+        try:
+            if args.schedule_command == "status":
+                return cmd_schedule_status(args.json)
+            if args.schedule_command == "enable":
+                return cmd_schedule_enable()
+            if args.schedule_command == "disable":
+                return cmd_schedule_disable()
+            if args.schedule_command == "apply":
+                return apply_schedule()
+            if args.schedule_command == "set":
+                enable = True if args.enable else False if args.disable else None
+                return cmd_schedule_set(args.light, args.dark, enable)
+        except ThemeError as exc:
+            log(f"schedule command failed: {exc}")
+            print(f"theme-toggle: {exc}", file=sys.stderr)
+            return 1
+    if args.command == "rollback":
+        os.environ["THEME_TOGGLE_NO_NOTIFY"] = "1" if args.no_notify else "0"
+        lock = acquire_lock()
+        if lock is None:
+            notify("Theme Toggle", "A theme switch is already in progress.")
+            return 1
+        try:
+            restore_latest()
+            return 0
+        except Exception as exc:
+            log(f"rollback failed: {exc}")
+            notify("Theme rollback failed", str(exc), "critical")
+            return 1
+        finally:
+            try:
+                mark_applied(kread(KDE_GLOBALS, "KDE", key="LookAndFeelPackage"))
+            except Exception:
+                pass
+            try:
+                lock.close()
+            except Exception:
+                pass
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,10 @@
+[Unit]
+Description=Mirror Plasma desktop wallpaper to the lock screen
+After=plasma-plasmashell.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/wallpaper-lock-sync sync
+
+[Install]
+WantedBy=default.target

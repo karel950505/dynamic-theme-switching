@@ -1,0 +1,19 @@
+{
+    "KPackageStructure": "Plasma/LookAndFeel",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Karel"
+            }
+        ],
+        "Description": "Dynamic splash screen generated from the current wallpaper",
+        "EnabledByDefault": false,
+        "Id": "org.karel.wallpaperlocksync.splash",
+        "License": "GPL-3.0",
+        "Name": "Wallpaper Sync (Dynamic)",
+        "Version": "1.0"
+    },
+    "Hidden": true,
+    "X-KDE-fallbackPackage": "org.kde.breeze.desktop",
+    "X-Plasma-APIVersion": "2"
+}

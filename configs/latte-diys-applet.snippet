@@ -1,0 +1,24 @@
+Latte "Do It Yourself Bar" applet configuration (excerpt from
+`~/.config/latte/My Distribution - MacOS.layout.latte`). The applet writes
+menu definitions over DBus using the startup script in `diys/`.
+
+[Containments][14][Applets][606]
+immutability=1
+plugin=org.kde.plasma.doityourselfbar
+
+[Containments][14][Applets][606][Configuration][Preferences]
+BlockButtonsSetCommonSizeForAll=true
+BlockIndicatorsStyle=3
+DBusInstanceId=1
+DBusSuccess=true
+StartupScriptPath=/usr/bin/interactive-theme_swithcher_to_use_with_diys_applet
+
+`DBusInstanceId=1` makes the DBus object path `/id_1`, which is the target used
+by `diys/interactive-theme_swithcher_to_use_with_diys_applet`:
+
+    qdbus org.kde.plasma.doityourselfbar /id_1 \
+          org.kde.plasma.doityourselfbar.pass "$DATA"
+
+The same block is present in both
+`My Distribution - MacOS.layout.latte` and
+`My Distribution - MacOS dynamic island.layout.latte`.

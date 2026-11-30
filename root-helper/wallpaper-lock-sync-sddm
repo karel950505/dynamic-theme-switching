@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+# Root helper for wallpaper-lock-sync / theme-toggle. Intended to be run via
+# pkexec. It can (a) copy a user's wallpaper to a world-readable SDDM cache and
+# point an SDDM theme at it, (b) switch the active SDDM theme and cursor.
+#
+# usage: wallpaper-lock-sync-sddm [--theme NAME] [--cursor NAME] [IMAGE]
+#   IMAGE            wallpaper to publish (must be inside the invoking user's home)
+#   --theme NAME     make NAME the active SDDM theme and apply IMAGE to it
+#   --cursor NAME    set the SDDM cursor theme (must be installed system-wide)
+#   --reset-background  give the theme (the --theme one, else the active one) back
+#                    its own shipped background instead of a synced image
+
+set -euo pipefail
+
+CACHE_DIR="/var/cache/wallpaper-lock-sync"
+THEME_BASE="/usr/share/sddm/themes"
+ICON_BASE="/usr/share/icons"
+SDDM_CONF="/etc/sddm.conf"
+SDDM_CONF_DIR="/etc/sddm.conf.d"
+SDDM_DEFAULT_CONF="$SDDM_CONF_DIR/kde_settings.conf"
+
+err() {
+    printf 'wallpaper-lock-sync-sddm: %s\n' "$*" >&2
+    exit 1
+}
+
+theme_arg=""
+cursor_arg=""
+src_arg=""
+reset_bg=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --theme) [[ $# -ge 2 ]] || err "--theme needs a value"; theme_arg="$2"; shift 2 ;;
+        --cursor) [[ $# -ge 2 ]] || err "--cursor needs a value"; cursor_arg="$2"; shift 2 ;;
+        --reset-background) reset_bg=1; shift ;;
+        --*) err "unknown option: $1" ;;
+        *)
+            [[ -z "$src_arg" ]] || err "only one image may be given"
+            src_arg="$1"
+            shift
+            ;;
+    esac
+done
+
+[[ -n "$theme_arg" || -n "$cursor_arg" || -n "$src_arg" || "$reset_bg" == 1 ]] || err "nothing to do"
+[[ "$reset_bg" == 0 || -z "$src_arg" ]] || err "--reset-background cannot be combined with an image"
+
+name_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
+
+if [[ -n "$theme_arg" ]]; then
+    name_ok "$theme_arg" || err "invalid theme name"
+    [[ -d "$THEME_BASE/$theme_arg" ]] || err "theme directory not found: $theme_arg"
+fi
+if [[ -n "$cursor_arg" ]]; then
+    name_ok "$cursor_arg" || err "invalid cursor theme name"
+fi
+
+install -d -m 755 "$CACHE_DIR"
+exec 9>"$CACHE_DIR/.helper.lock"
+flock -w 60 9 || err "another helper run is in progress"
+
+ORIGINALS_DIR="$CACHE_DIR/theme-originals"
+
+# Remember each theme's own theme.conf.user the first time we see it, before a
+# synced image overwrites it, so the theme's shipped background can come back.
+snapshot_originals() {
+    local d name user bg
+    install -d -m 755 "$ORIGINALS_DIR"
+    for d in "$THEME_BASE"/*/; do
+        d="${d%/}"
+        name="$(basename "$d")"
+        user="$d/theme.conf.user"
+        [[ -f "$user" && ! -e "$ORIGINALS_DIR/$name.conf.user" ]] || continue
+        bg="$(kreadconfig5 --file "$user" --group General --key background 2>/dev/null || true)"
+        [[ "$bg" == "$CACHE_DIR"/* ]] && continue
+        cp -- "$user" "$ORIGINALS_DIR/$name.conf.user"
+        chmod 644 "$ORIGINALS_DIR/$name.conf.user"
+    done
+}
+
+reset_theme_background() {
+    local name="$1" dir="$THEME_BASE/$1" user snap bg img
+    user="$dir/theme.conf.user"
+    snap="$ORIGINALS_DIR/$name.conf.user"
+    if [[ -f "$snap" ]]; then
+        cp -- "$snap" "$user"
+        chmod 644 "$user"
+        return 0
+    fi
+    bg="$(kreadconfig5 --file "$dir/theme.conf" --group General --key background 2>/dev/null || true)"
+    if [[ -n "$bg" && "$bg" != /* && -f "$dir/$bg" ]]; then
+        kwriteconfig5 --file "$user" --group General --key background "$bg"
+        kwriteconfig5 --file "$user" --group General --key type image
+        chmod 644 "$user"
+        return 0
+    fi
+    img="$(find "$dir" -maxdepth 1 -type f \( -iname '*.jpg' -o -iname '*.png' -o -iname '*.webp' \) \
+        ! -iname 'preview*' ! -iname 'default-logo*' -printf '%s %f\n' 2>/dev/null | sort -rn | head -n 1 | cut -d' ' -f2-)"
+    if [[ -n "$img" ]]; then
+        kwriteconfig5 --file "$user" --group General --key background "$img"
+        kwriteconfig5 --file "$user" --group General --key type image
+        chmod 644 "$user"
+        return 0
+    fi
+    err "no shipped background found for theme: $name"
+}
+
+conf_value() {
+    local f val result=""
+    for f in "$SDDM_CONF" "$SDDM_CONF_DIR"/*.conf; do
+        [[ -f "$f" ]] || continue
+        val="$(kreadconfig5 --file "$f" --group Theme --key "$1" 2>/dev/null || true)"
+        [[ -n "$val" ]] && result="$val"
+    done
+    printf '%s\n' "$result"
+}
+
+conf_target_file() {
+    local f val target=""
+    for f in "$SDDM_CONF" "$SDDM_CONF_DIR"/*.conf; do
+        [[ -f "$f" ]] || continue
+        val="$(kreadconfig5 --file "$f" --group Theme --key "$1" 2>/dev/null || true)"
+        [[ -n "$val" ]] && target="$f"
+    done
+    printf '%s\n' "${target:-$SDDM_DEFAULT_CONF}"
+}
+
+set_conf_value() {
+    local key="$1" value="$2" current file
+    current="$(conf_value "$key")"
+    [[ "$current" == "$value" ]] && return 0
+    file="$(conf_target_file "$key")"
+    kwriteconfig5 --file "$file" --group Theme --key "$key" "$value"
+    chmod 644 "$file" 2>/dev/null || true
+}
+
+# SDDM runs as its own user, so the cursor theme must live under /usr/share/icons.
+# When it only exists in the invoking user's home, publish a plain-file copy.
+ensure_system_cursor() {
+    local name="$1" uid home base tmp
+    [[ -d "$ICON_BASE/$name/cursors" ]] && return 0
+    uid="${PKEXEC_UID:-$(id -u)}"
+    [[ "$uid" != "0" ]] || err "cursor theme not installed: $name"
+    home="$(getent passwd "$uid" | cut -d: -f6)"
+    [[ -n "$home" ]] || err "cannot determine home for uid $uid"
+    for base in "$home/.icons" "$home/.local/share/icons"; do
+        [[ -d "$base/$name/cursors" && ! -L "$base/$name" ]] || continue
+        if [[ -n "$(find "$base/$name" -type l -print -quit)" ]]; then
+            err "refusing to publish cursor theme containing symlinks: $name"
+        fi
+        tmp="$(mktemp -d "$ICON_BASE/.${name}.XXXXXX")"
+        trap 'rm -rf "$tmp"' EXIT
+        cp -r --no-preserve=ownership,mode -- "$base/$name/." "$tmp/"
+        find "$tmp" -type d -exec chmod 755 {} +
+        find "$tmp" -type f -exec chmod 644 {} +
+        chown -R root:root "$tmp" 2>/dev/null || true
+        rm -rf "$ICON_BASE/$name"
+        mv -T "$tmp" "$ICON_BASE/$name"
+        trap - EXIT
+        return 0
+    done
+    err "cursor theme not found: $name"
+}
+
+if [[ -n "$cursor_arg" ]]; then
+    ensure_system_cursor "$cursor_arg"
+fi
+
+snapshot_originals
+
+theme="$theme_arg"
+if [[ -z "$theme" ]]; then
+    theme="$(conf_value Current)"
+fi
+
+if [[ "$reset_bg" == 1 ]]; then
+    [[ -n "$theme" && -d "$THEME_BASE/$theme" ]] || err "could not determine the SDDM theme to reset"
+    reset_theme_background "$theme"
+fi
+
+dest=""
+if [[ -n "$src_arg" ]]; then
+    uid="${PKEXEC_UID:-$(id -u)}"
+
+    [[ -f "$src_arg" ]] || err "source is not a regular file"
+    [[ ! -L "$src_arg" ]] || err "source must not be a symlink"
+    src="$(readlink -f -- "$src_arg")" || err "cannot resolve source"
+
+    if [[ "$uid" != "0" ]]; then
+        home="$(getent passwd "$uid" | cut -d: -f6)"
+        [[ -n "$home" ]] || err "cannot determine home for uid $uid"
+        case "$src" in
+            "$home"/*) ;;
+            *) err "source is outside the invoking user's home" ;;
+        esac
+    fi
+
+    mime="$(file --mime-type -b -- "$src" 2>/dev/null || true)"
+    case "$mime" in
+        image/jpeg) ext="jpg" ;;
+        image/png) ext="png" ;;
+        image/webp) ext="webp" ;;
+        image/gif) ext="gif" ;;
+        image/bmp) ext="bmp" ;;
+        image/svg+xml) ext="svg" ;;
+        image/*)
+            ext="${src##*.}"
+            ext="${ext,,}"
+            [[ "$ext" =~ ^[a-z0-9]{1,8}$ ]] || ext="img"
+            ;;
+        *) err "unsupported image type: ${mime:-unknown}" ;;
+    esac
+
+    [[ -n "$theme" ]] || err "could not determine the active SDDM theme"
+    [[ -d "$THEME_BASE/$theme" ]] || err "theme directory not found: $theme"
+
+    dest="$CACHE_DIR/background.$ext"
+    tmp="$(mktemp "$CACHE_DIR/.background.XXXXXX")"
+    trap 'rm -f "$tmp"' EXIT
+    cp -- "$src" "$tmp"
+    chmod 644 "$tmp"
+    mv -f "$tmp" "$dest"
+    trap - EXIT
+    chown root:root "$dest" 2>/dev/null || true
+
+    theme_conf="$THEME_BASE/$theme/theme.conf.user"
+    kwriteconfig5 --file "$theme_conf" --group General --key background "$dest"
+    kwriteconfig5 --file "$theme_conf" --group General --key type image
+    chmod 644 "$theme_conf" 2>/dev/null || true
+fi
+
+if [[ -n "$theme_arg" ]]; then
+    set_conf_value Current "$theme_arg"
+fi
+if [[ -n "$cursor_arg" ]]; then
+    set_conf_value CursorTheme "$cursor_arg"
+fi
+
+if [[ -n "$dest" ]]; then
+    printf '%s\n' "$dest"
+else
+    printf '%s\n' "${theme:-ok}"
+fi

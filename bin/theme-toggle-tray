@@ -1,0 +1,519 @@
+#!/usr/bin/env python3
+"""Tray icon for theme-toggle."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from PyQt5.QtCore import QProcess, Qt, QTime, QTimer
+from PyQt5.QtGui import QIcon, QPainter, QPixmap
+from PyQt5.QtWidgets import (
+    QAction,
+    QApplication,
+    QCheckBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
+    QMenu,
+    QMessageBox,
+    QSystemTrayIcon,
+    QTimeEdit,
+)
+
+HOME = Path.home()
+THEME_TOGGLE = HOME / ".local/bin/theme-toggle"
+WALLPAPER_SYNC = HOME / ".local/bin/wallpaper-lock-sync"
+STATE = Path(os.environ.get("XDG_STATE_HOME") or (HOME / ".local/state")) / "theme-toggle"
+LOCK_FILE = STATE / "tray.lock"
+
+
+class ScheduleDialog(QDialog):
+    def __init__(self, data: dict[str, object], parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Theme schedule")
+        layout = QFormLayout(self)
+
+        self.light_edit = QTimeEdit(self)
+        self.dark_edit = QTimeEdit(self)
+        for editor in (self.light_edit, self.dark_edit):
+            editor.setDisplayFormat("HH:mm")
+
+        light = QTime.fromString(str(data.get("light") or "07:00"), "HH:mm")
+        dark = QTime.fromString(str(data.get("dark") or "19:00"), "HH:mm")
+        self.light_edit.setTime(light if light.isValid() else QTime(7, 0))
+        self.dark_edit.setTime(dark if dark.isValid() else QTime(19, 0))
+
+        self.enabled_box = QCheckBox("Enable schedule", self)
+        self.enabled_box.setChecked(bool(data.get("enabled")))
+
+        layout.addRow("Light at", self.light_edit)
+        layout.addRow("Dark at", self.dark_edit)
+        layout.addRow(self.enabled_box)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addRow(buttons)
+
+    def values(self) -> tuple[str, str, bool]:
+        return (
+            self.light_edit.time().toString("HH:mm"),
+            self.dark_edit.time().toString("HH:mm"),
+            self.enabled_box.isChecked(),
+        )
+
+
+class ThemeTray:
+    def __init__(self, app: QApplication) -> None:
+        self.app = app
+        self.variant = ""
+        self.schedule_data: dict[str, object] = {}
+        self.proc = QProcess()
+        self.proc.finished.connect(self.on_finished)
+        self.schedule_proc = QProcess()
+        self.schedule_proc.finished.connect(self.on_schedule_finished)
+        self.sync_proc = QProcess()
+        self.sync_proc.finished.connect(self.on_sync_finished)
+        self.sync_data: dict[str, str] = {}
+
+        self.tray = QSystemTrayIcon()
+        self.menu = QMenu()
+
+        self.toggle_action = QAction("Toggle light/dark", self.menu)
+        self.toggle_action.triggered.connect(self.toggle)
+        self.menu.addAction(self.toggle_action)
+
+        self.status_action = QAction("Current: unknown", self.menu)
+        self.status_action.setEnabled(False)
+        self.menu.addAction(self.status_action)
+
+        self.schedule_menu = QMenu("Schedule", self.menu)
+        self.schedule_enabled_action = QAction("Enabled", self.schedule_menu)
+        self.schedule_enabled_action.setCheckable(True)
+        self.schedule_enabled_action.triggered.connect(self.set_schedule_enabled)
+        self.schedule_menu.addAction(self.schedule_enabled_action)
+
+        self.schedule_summary_action = QAction(
+            "Light 07:00 / Dark 19:00", self.schedule_menu
+        )
+        self.schedule_summary_action.setEnabled(False)
+        self.schedule_menu.addAction(self.schedule_summary_action)
+
+        self.schedule_edit_action = QAction("Edit schedule…", self.schedule_menu)
+        self.schedule_edit_action.triggered.connect(self.edit_schedule)
+        self.schedule_menu.addAction(self.schedule_edit_action)
+        self.menu.addMenu(self.schedule_menu)
+
+        self.sync_menu = QMenu("Wallpaper sync", self.menu)
+        self.sync_enabled_action = QAction("Enabled", self.sync_menu)
+        self.sync_enabled_action.setCheckable(True)
+        self.sync_enabled_action.triggered.connect(self.set_sync_enabled)
+        self.sync_menu.addAction(self.sync_enabled_action)
+        self.sync_menu.addSeparator()
+        self.sync_info_actions: dict[str, QAction] = {}
+        for key, text in (
+            ("wallpaper", "Wallpaper: unknown"),
+            ("lock", "Lock screen: unknown"),
+            ("sddm", "SDDM: unknown"),
+            ("splash", "Welcome screen: unknown"),
+            ("watcher", "Watcher: unknown"),
+        ):
+            action = QAction(text, self.sync_menu)
+            action.setEnabled(False)
+            self.sync_menu.addAction(action)
+            self.sync_info_actions[key] = action
+        self.sync_menu.addSeparator()
+        self.sync_now_action = QAction("Sync now", self.sync_menu)
+        self.sync_now_action.triggered.connect(self.sync_now)
+        self.sync_menu.addAction(self.sync_now_action)
+        self.menu.addMenu(self.sync_menu)
+
+        self.menu.addSeparator()
+
+        self.refresh_action = QAction("Refresh status", self.menu)
+        self.refresh_action.triggered.connect(self.refresh)
+        self.menu.addAction(self.refresh_action)
+
+        self.rollback_action = QAction("Rollback last switch", self.menu)
+        self.rollback_action.triggered.connect(self.rollback)
+        self.menu.addAction(self.rollback_action)
+
+        self.menu.addSeparator()
+
+        self.quit_action = QAction("Quit", self.menu)
+        self.quit_action.triggered.connect(self.app.quit)
+        self.menu.addAction(self.quit_action)
+
+        self.tray.setContextMenu(self.menu)
+        self.tray.setToolTip("Theme Toggle")
+        self.tray.activated.connect(self.on_activated)
+
+        self.refresh()
+        self.tray.show()
+        QTimer.singleShot(0, self.refresh)
+
+    def run_status(self) -> str:
+        if not THEME_TOGGLE.is_file():
+            return ""
+        try:
+            proc = subprocess.run(
+                [str(THEME_TOGGLE), "status", "--short"],
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+        except Exception:
+            return ""
+        return proc.stdout.strip()
+
+    def run_schedule_status(self) -> dict[str, object]:
+        if not THEME_TOGGLE.is_file():
+            return {}
+        try:
+            proc = subprocess.run(
+                [str(THEME_TOGGLE), "schedule", "status", "--json"],
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=20,
+            )
+            data = json.loads(proc.stdout)
+        except Exception:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def refresh_schedule(self) -> None:
+        data = self.run_schedule_status()
+        self.schedule_data = data
+        self.schedule_enabled_action.blockSignals(True)
+        self.schedule_enabled_action.setChecked(bool(data.get("enabled")))
+        self.schedule_enabled_action.blockSignals(False)
+        if data.get("valid") is False:
+            self.schedule_summary_action.setText("Invalid schedule")
+        else:
+            summary = (
+                f"Light {data.get('light') or '07:00'} / "
+                f"Dark {data.get('dark') or '19:00'}"
+            )
+            if data.get("enabled") and not data.get("timer_active"):
+                summary += " (timer inactive)"
+            self.schedule_summary_action.setText(summary)
+
+    def set_schedule_enabled(self, checked: bool) -> None:
+        args = ["schedule", "enable" if checked else "disable"]
+        self.start_schedule(args)
+
+    def edit_schedule(self) -> None:
+        if not self.schedule_data:
+            self.refresh_schedule()
+        dialog = ScheduleDialog(self.schedule_data)
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        light, dark, enabled = dialog.values()
+        args = ["schedule", "set", "--light", light, "--dark", dark]
+        args.append("--enable" if enabled else "--disable")
+        self.start_schedule(args)
+
+    def start_schedule(self, args: list[str]) -> None:
+        if not THEME_TOGGLE.is_file():
+            self.tray.showMessage(
+                "Theme Toggle",
+                f"Backend not found: {THEME_TOGGLE}",
+                QSystemTrayIcon.Critical,
+                5000,
+            )
+            return
+        if self.proc.state() != QProcess.NotRunning:
+            return
+        if (
+            self.schedule_proc.state() != QProcess.NotRunning
+            or self.sync_proc.state() != QProcess.NotRunning
+        ):
+            return
+        self.toggle_action.setEnabled(False)
+        self.refresh_action.setEnabled(False)
+        self.rollback_action.setEnabled(False)
+        self.sync_menu.setEnabled(False)
+        self.schedule_enabled_action.setEnabled(False)
+        self.schedule_edit_action.setEnabled(False)
+        self.schedule_menu.setToolTip("Updating schedule…")
+        self.schedule_proc.start(str(THEME_TOGGLE), args)
+
+    def on_schedule_finished(self, exit_code: int, _exit_status) -> None:
+        self.toggle_action.setEnabled(True)
+        self.refresh_action.setEnabled(True)
+        self.rollback_action.setEnabled(True)
+        self.sync_menu.setEnabled(True)
+        self.schedule_enabled_action.setEnabled(True)
+        self.schedule_edit_action.setEnabled(True)
+        self.schedule_menu.setToolTip("")
+        self.refresh()
+        if exit_code != 0:
+            self.tray.showMessage(
+                "Theme Toggle",
+                "Schedule update failed. See the theme-toggle log.",
+                QSystemTrayIcon.Warning,
+                5000,
+            )
+
+    def run_sync_status(self) -> dict[str, str]:
+        if not WALLPAPER_SYNC.is_file():
+            return {}
+        try:
+            proc = subprocess.run(
+                [str(WALLPAPER_SYNC), "status"],
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=20,
+            )
+        except Exception:
+            return {}
+        data: dict[str, str] = {}
+        for line in proc.stdout.splitlines():
+            key, sep, value = line.partition(": ")
+            if sep:
+                data[key.strip()] = value.strip()
+        return data
+
+    @staticmethod
+    def short_name(path: str) -> str:
+        if not path or path.startswith("<"):
+            return "none"
+        parts = Path(path).parts
+        if "wallpapers" in parts:
+            idx = parts.index("wallpapers")
+            if idx + 1 < len(parts):
+                return parts[idx + 1]
+        return Path(path).name
+
+    def refresh_sync(self) -> None:
+        data = self.run_sync_status()
+        self.sync_data = data
+        enabled = data.get("Sync") == "on"
+        self.sync_enabled_action.blockSignals(True)
+        self.sync_enabled_action.setChecked(enabled)
+        self.sync_enabled_action.blockSignals(False)
+        self.sync_now_action.setEnabled(enabled)
+        info = self.sync_info_actions
+        if not data:
+            for action in info.values():
+                action.setText("unavailable")
+            return
+
+        own = data.get("Surfaces mode") == "theme"
+
+        def state(value: str | None) -> str:
+            if own:
+                return "theme's own"
+            return "in sync" if value == "yes" else "out of sync"
+
+        wallpaper = data.get("Desktop active image") or data.get("Desktop image", "")
+        info["wallpaper"].setText(f"Wallpaper: {self.short_name(wallpaper)}")
+        info["lock"].setText(f"Lock screen: {state(data.get('Images match'))}")
+        sddm_theme = data.get("SDDM theme", "unknown")
+        info["sddm"].setText(
+            f"SDDM ({sddm_theme}): {state(data.get('SDDM synced'))}"
+        )
+        if own:
+            splash = f"theme's own ({data.get('Splash theme', 'unknown')})"
+        else:
+            splash = state(data.get("Splash synced"))
+        info["splash"].setText(f"Welcome screen: {splash}")
+        info["watcher"].setText(f"Watcher: {data.get('Watcher', 'unknown')}")
+        self.sync_menu.setTitle(
+            "Wallpaper sync (on)" if enabled else "Wallpaper sync (off)"
+        )
+
+    def set_sync_enabled(self, checked: bool) -> None:
+        self.start_sync(["enable" if checked else "disable"])
+
+    def sync_now(self) -> None:
+        self.start_sync(["sync", "--now"])
+
+    def set_busy(self, busy: bool) -> None:
+        self.toggle_action.setEnabled(not busy)
+        self.refresh_action.setEnabled(not busy)
+        self.rollback_action.setEnabled(not busy)
+        self.schedule_menu.setEnabled(not busy)
+        self.sync_menu.setEnabled(not busy)
+
+    def start_sync(self, args: list[str]) -> None:
+        if not WALLPAPER_SYNC.is_file():
+            self.tray.showMessage(
+                "Theme Toggle",
+                f"Backend not found: {WALLPAPER_SYNC}",
+                QSystemTrayIcon.Critical,
+                5000,
+            )
+            self.refresh_sync()
+            return
+        if (
+            self.proc.state() != QProcess.NotRunning
+            or self.schedule_proc.state() != QProcess.NotRunning
+            or self.sync_proc.state() != QProcess.NotRunning
+        ):
+            self.refresh_sync()
+            return
+        self.set_busy(True)
+        self.tray.setToolTip("Theme Toggle — syncing…")
+        self.sync_proc.start(str(WALLPAPER_SYNC), args)
+
+    def on_sync_finished(self, exit_code: int, _exit_status) -> None:
+        self.set_busy(False)
+        self.refresh()
+        if exit_code != 0:
+            self.tray.showMessage(
+                "Theme Toggle",
+                "Wallpaper sync failed. See the wallpaper-lock-sync log.",
+                QSystemTrayIcon.Warning,
+                5000,
+            )
+
+    def set_icon(self, variant: str) -> None:
+        icon_paths = {
+            "dark": HOME / ".local/share/icons/MacTahoe-dark/actions/symbolic/dark-mode-symbolic.svg",
+            "light": HOME / ".local/share/icons/MacTahoe-light/actions/symbolic/dark-mode-symbolic.svg",
+        }
+        icon = QIcon()
+        icon_path = icon_paths.get(variant)
+        if icon_path and icon_path.is_file():
+            icon = QIcon(str(icon_path))
+        if icon.isNull():
+            icon = QIcon.fromTheme("dark-mode-symbolic")
+        if icon.isNull():
+            name = "weather-clear-night" if variant == "dark" else "weather-clear"
+            icon = QIcon.fromTheme(name)
+        if icon.isNull():
+            icon = QIcon.fromTheme("preferences-desktop-theme")
+
+        padded = QIcon()
+        for size in (16, 22, 24, 32):
+            src = icon.pixmap(size, size)
+            if src.isNull():
+                continue
+            pad = max(1, round(size * 0.12))
+            inner = size - pad * 2
+            canvas = QPixmap(size, size)
+            canvas.fill(Qt.transparent)
+            painter = QPainter(canvas)
+            painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            painter.drawPixmap(pad, pad, inner, inner, src)
+            painter.end()
+            padded.addPixmap(canvas)
+        if not padded.isNull():
+            icon = padded
+
+        self.tray.setIcon(icon)
+
+    def refresh(self) -> None:
+        variant = self.run_status()
+        self.variant = variant
+        label = {"dark": "dark", "light": "light"}.get(variant, "unknown")
+        self.status_action.setText(f"Current: {label}")
+        self.tray.setToolTip(f"Theme Toggle — {label}")
+        self.set_icon(variant)
+        self.refresh_schedule()
+        self.refresh_sync()
+
+    def start(self, args: list[str]) -> None:
+        if not THEME_TOGGLE.is_file():
+            self.tray.showMessage(
+                "Theme Toggle",
+                f"Backend not found: {THEME_TOGGLE}",
+                QSystemTrayIcon.Critical,
+                5000,
+            )
+            return
+        if self.proc.state() != QProcess.NotRunning:
+            return
+        if (
+            self.schedule_proc.state() != QProcess.NotRunning
+            or self.sync_proc.state() != QProcess.NotRunning
+        ):
+            return
+        self.set_busy(True)
+        self.tray.setToolTip("Theme Toggle — switching…")
+        self.proc.start(str(THEME_TOGGLE), args)
+
+    def toggle(self) -> None:
+        self.start(["toggle"])
+
+    def rollback(self) -> None:
+        if self.proc.state() != QProcess.NotRunning:
+            return
+        answer = QMessageBox.question(
+            None,
+            "Theme Toggle",
+            "Restore the theme from the latest backup?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer == QMessageBox.Yes:
+            self.start(["rollback"])
+
+    def on_finished(self, exit_code: int, _exit_status) -> None:
+        self.set_busy(False)
+        self.refresh()
+        if exit_code != 0:
+            self.tray.setToolTip("Theme Toggle — switch failed")
+
+    def on_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason == QSystemTrayIcon.Trigger:
+            self.toggle()
+
+
+def acquire_lock():
+    STATE.mkdir(parents=True, exist_ok=True)
+    handle = LOCK_FILE.open("w", encoding="utf-8")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None
+    return handle
+
+
+def main() -> int:
+    lock = acquire_lock()
+    if lock is None:
+        print("theme-toggle-tray: already running", file=sys.stderr)
+        return 0
+
+    app = QApplication(sys.argv)
+    app.setApplicationName("Theme Toggle Tray")
+    app.setQuitOnLastWindowClosed(False)
+
+    holder: dict[str, ThemeTray] = {}
+    attempts = 40
+
+    def start_tray() -> None:
+        nonlocal attempts
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            attempts -= 1
+            if attempts <= 0:
+                print("theme-toggle-tray: no system tray available", file=sys.stderr)
+                app.quit()
+                return
+            QTimer.singleShot(1000, start_tray)
+            return
+        holder["tray"] = ThemeTray(app)
+
+    QTimer.singleShot(0, start_tray)
+    code = app.exec_()
+    if "tray" in holder:
+        holder["tray"].tray.hide()
+    lock.close()
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

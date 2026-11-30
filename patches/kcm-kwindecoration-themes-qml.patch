@@ -1,0 +1,110 @@
+--- a/contents/ui/Themes.qml
++++ b/contents/ui/Themes.qml
+@@ -7,10 +7,69 @@
+ import QtQuick 2.15
+ 
+ import org.kde.kcm 1.6 as KCM
++import org.kde.kitemmodels 1.0
+ import org.kde.kirigami 2.20 as Kirigami
+ import org.kde.kwin.private.kdecoration 1.0 as KDecoration
+ 
+ KCM.GridView {
++    id: root
++
++    readonly property var hiddenThemeNames: [
++        "Breeze", "Brisa",
++        "Plastik", "Plástico"
++    ]
++
++    function isHiddenTheme(name) {
++        return root.hiddenThemeNames.indexOf(name) !== -1;
++    }
++
++    function proxyRowForSourceRow(sourceRow) {
++        if (sourceRow < 0) {
++            return -1;
++        }
++        var proxyRow = 0;
++        var proxyCount = hiddenProxy.count;
++        for (var i = 0; i < sourceRow; ++i) {
++            var idx = hiddenProxy.sourceModel.index(i, 0);
++            if (idx.row < 0) {
++                break;
++            }
++            if (!root.isHiddenTheme(hiddenProxy.sourceModel.data(idx, Qt.DisplayRole))) {
++                proxyRow++;
++            }
++        }
++        return proxyRow;
++    }
++
++    function sourceRowForProxyRow(proxyRow) {
++        var visibleRow = 0;
++        for (var i = 0; ; ++i) {
++            var idx = hiddenProxy.sourceModel.index(i, 0);
++            if (idx.row < 0) {
++                return -1;
++            }
++            if (!root.isHiddenTheme(hiddenProxy.sourceModel.data(idx, Qt.DisplayRole))) {
++                if (visibleRow === proxyRow) {
++                    return i;
++                }
++                visibleRow++;
++            }
++        }
++    }
++
++    KSortFilterProxyModel {
++        id: hiddenProxy
++        sourceModel: kcm.themesModel
++        filterRowCallback: function(source_row, source_parent) {
++            var model = hiddenProxy.sourceModel;
++            if (!model) {
++                return true;
++            }
++            var idx = model.index(source_row, 0, source_parent);
++            return idx.row >= 0 && !root.isHiddenTheme(model.data(idx, Qt.DisplayRole));
++        }
++    }
++
+     function updateDecoration(item, marginTopLeft, marginBottomRight) {
+         const mainMargin = Kirigami.Units.largeSpacing;
+         const shd = item.shadow;
+@@ -20,8 +79,8 @@
+         item.anchors.bottomMargin = mainMargin + marginBottomRight - (shd ? shd.paddingBottom : 0);
+     }
+ 
+-    view.model: kcm.themesModel
+-    view.currentIndex: kcm.theme
++    view.model: hiddenProxy
++    view.currentIndex: root.proxyRowForSourceRow(kcm.theme)
+     view.onContentHeightChanged: view.positionViewAtIndex(view.currentIndex, GridView.Visible)
+ 
+     view.implicitCellWidth: Kirigami.Units.gridUnit * 18
+@@ -90,7 +149,7 @@
+                 tooltip: i18n("Edit %1 Theme", model.display)
+                 enabled: model.configureable
+                 onTriggered: {
+-                    kcm.theme = index;
++                    kcm.theme = root.sourceRowForProxyRow(index);
+                     view.currentIndex = index;
+                     bridgeItem.bridge.configure(delegate);
+                 }
+@@ -98,7 +157,7 @@
+         ]
+ 
+         onClicked: {
+-            kcm.theme = index;
++            kcm.theme = root.sourceRowForProxyRow(index);
+             view.currentIndex = index;
+         }
+         onDoubleClicked: {
+@@ -108,7 +167,7 @@
+     Connections {
+         target: kcm
+         function onThemeChanged() {
+-            view.currentIndex = kcm.theme;
++            view.currentIndex = root.proxyRowForSourceRow(kcm.theme);
+         }
+     }
+ }

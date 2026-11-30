@@ -1,0 +1,10 @@
+--- a/contents/ui/ImageStackView.qml
++++ b/contents/ui/ImageStackView.qml
+@@ -137,6 +137,6 @@
+         targetSize: view.sourceSize
+ 
+         onActualSizeChanged: Qt.callLater(loadImage);
+-        onColorSchemeChanged: loadImageImmediately();
++        onColorSchemeChanged: Qt.callLater(loadImage);
+     }
+ }

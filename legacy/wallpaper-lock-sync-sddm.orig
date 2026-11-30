@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Root helper: copy a user's wallpaper to a world-readable SDDM cache and
+# point the active SDDM theme at it. Intended to be run via pkexec.
+
+set -euo pipefail
+
+CACHE_DIR="/var/cache/wallpaper-lock-sync"
+THEME_BASE="/usr/share/sddm/themes"
+SDDM_CONF="/etc/sddm.conf"
+SDDM_CONF_DIR="/etc/sddm.conf.d"
+
+err() {
+    printf 'wallpaper-lock-sync-sddm: %s\n' "$*" >&2
+    exit 1
+}
+
+[[ $# -eq 1 ]] || err "usage: $0 <image>"
+src_arg="$1"
+
+uid="${PKEXEC_UID:-$(id -u)}"
+
+[[ -f "$src_arg" ]] || err "source is not a regular file"
+[[ ! -L "$src_arg" ]] || err "source must not be a symlink"
+src="$(readlink -f -- "$src_arg")" || err "cannot resolve source"
+
+if [[ "$uid" != "0" ]]; then
+    home="$(getent passwd "$uid" | cut -d: -f6)"
+    [[ -n "$home" ]] || err "cannot determine home for uid $uid"
+    case "$src" in
+        "$home"/*) ;;
+        *) err "source is outside the invoking user's home" ;;
+    esac
+fi
+
+mime="$(file --mime-type -b -- "$src" 2>/dev/null || true)"
+case "$mime" in
+    image/jpeg) ext="jpg" ;;
+    image/png) ext="png" ;;
+    image/webp) ext="webp" ;;
+    image/gif) ext="gif" ;;
+    image/bmp) ext="bmp" ;;
+    image/svg+xml) ext="svg" ;;
+    image/*)
+        ext="${src##*.}"
+        ext="${ext,,}"
+        [[ "$ext" =~ ^[a-z0-9]{1,8}$ ]] || ext="img"
+        ;;
+    *) err "unsupported image type: ${mime:-unknown}" ;;
+esac
+
+theme=""
+for f in "$SDDM_CONF" "$SDDM_CONF_DIR"/*.conf; do
+    [[ -f "$f" ]] || continue
+    val="$(kreadconfig5 --file "$f" --group Theme --key Current 2>/dev/null || true)"
+    [[ -n "$val" ]] && theme="$val"
+done
+[[ -n "$theme" ]] || err "could not determine the active SDDM theme"
+[[ -d "$THEME_BASE/$theme" ]] || err "theme directory not found: $theme"
+
+install -d -m 755 "$CACHE_DIR"
+dest="$CACHE_DIR/background.$ext"
+tmp="$(mktemp "$CACHE_DIR/.background.XXXXXX")"
+trap 'rm -f "$tmp"' EXIT
+cp -- "$src" "$tmp"
+chmod 644 "$tmp"
+mv -f "$tmp" "$dest"
+trap - EXIT
+chown root:root "$dest" 2>/dev/null || true
+
+theme_conf="$THEME_BASE/$theme/theme.conf.user"
+kwriteconfig5 --file "$theme_conf" --group General --key background "$dest"
+kwriteconfig5 --file "$theme_conf" --group General --key type image
+chmod 644 "$theme_conf" 2>/dev/null || true
+
+printf '%s\n' "$dest"

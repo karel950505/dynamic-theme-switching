@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Apply the full theme-toggle pipeline after an external Global Theme change."""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or (HOME / ".config"))
+STATE = Path(os.environ.get("XDG_STATE_HOME") or (HOME / ".local/state")) / "theme-toggle"
+KDE_GLOBALS = CONFIG / "kdeglobals"
+TOGGLE = Path(os.environ.get("THEME_TOGGLE") or (HOME / ".local/bin/theme-toggle"))
+TOGGLE_LOCK = STATE / "toggle.lock"
+WATCH_LOCK = STATE / "kcm-watch.lock"
+STAMP = STATE / "applied-lf"
+LOG = STATE / "kcm-watch.log"
+KREAD = shutil.which("kreadconfig6") or shutil.which("kreadconfig5")
+
+
+def log(message: str) -> None:
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with LOG.open("a", encoding="utf-8") as handle:
+            handle.write(f"{stamp} {message}\n")
+        if LOG.stat().st_size > 120_000:
+            lines = LOG.read_text(encoding="utf-8", errors="replace").splitlines()
+            LOG.write_text("\n".join(lines[-600:]) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def read_lf() -> str:
+    if not KREAD:
+        raise RuntimeError("kreadconfig5/6 is required")
+    proc = subprocess.run(
+        [KREAD, "--file", str(KDE_GLOBALS), "--group", "KDE", "--key", "LookAndFeelPackage"],
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout.strip()
+
+
+def read_stamp() -> str:
+    try:
+        return STAMP.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def write_stamp(value: str) -> None:
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        tmp = STAMP.with_suffix(".tmp")
+        tmp.write_text(value.strip() + "\n", encoding="utf-8")
+        os.replace(tmp, STAMP)
+    except Exception as exc:
+        log(f"could not record stamp: {exc}")
+
+
+def lock_file(path: Path, blocking: bool):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open("a", encoding="utf-8")
+    try:
+        flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+        fcntl.flock(handle, flags)
+    except BlockingIOError:
+        handle.close()
+        return None
+    return handle
+
+
+def main() -> int:
+    if not TOGGLE.is_file():
+        log(f"theme-toggle not found: {TOGGLE}")
+        return 1
+    watch_lock = lock_file(WATCH_LOCK, True)
+    if watch_lock is None:
+        return 1
+    try:
+        try:
+            lf = read_lf()
+        except Exception as exc:
+            log(f"could not read LookAndFeelPackage: {exc}")
+            return 1
+        if not lf:
+            log("no LookAndFeelPackage set; nothing to do")
+            return 0
+
+        stamp = read_stamp()
+        if stamp.lower() == lf.lower():
+            return 0
+
+        busy = lock_file(TOGGLE_LOCK, False)
+        if busy is None:
+            log(f"defer {lf}: a theme switch is in progress")
+            return 0
+        busy.close()
+
+        resolved = subprocess.run(
+            [str(TOGGLE), "resolve-lf", lf],
+            capture_output=True,
+            text=True,
+        )
+        if resolved.returncode != 0:
+            log(f"skip unsupported global theme: {lf}")
+            write_stamp(lf)
+            return 0
+
+        if read_stamp().lower() == lf.lower():
+            return 0
+
+        target = resolved.stdout.strip()
+        log(f"external change {stamp or '<none>'} -> {lf} ({target}); applying full pipeline")
+        proc = subprocess.run(
+            [str(TOGGLE), "apply-lf", lf, "--no-notify"],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode == 0:
+            log(f"applied {lf}")
+        else:
+            detail = (proc.stderr or proc.stdout).strip()
+            log(f"apply failed for {lf}: {detail}")
+        write_stamp(lf)
+        return proc.returncode
+    finally:
+        watch_lock.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,221 @@
+#!/bin/bash
+#*******************************************************************************************************************************
+# Info
+info(){
+    echo "*************************************************************************************************************************"
+    echo "Written by K. García Medina, 2023. Updated for live dynamic switching, 2026."
+    echo "This script simultaneously changes sddm theme, konsave profile, and applies all KDE/Qt/GTK themes and wallpapers live without logout."
+    echo "Required sudo lines (/bin/sed) have been included in the sudoers file, so no password is needed."
+    echo "*************************************************************************************************************************"
+}
+#*******************************************************************************************************************************
+# Usage function
+usage() {
+    info
+    echo " "
+    echo "Usage: $0 [-t <theme name>] [-m <theme mode>]"
+    echo " "
+    echo "Options"
+    echo "  -t             Theme name (e.g. MacVentura, MacSonoma, MacMonterey, MacTahoe, MacGoldenGate, MacWhiteSur)"
+    echo "  -m             Theme mode (Light, Dark, Alt)"
+    echo " "
+    echo "Available themes:"
+    konsave -l 2>/dev/null || /home/karel/.local/share/pipx/venvs/konsave/bin/konsave -l
+    exit 1
+}
+
+KONSAVE_BIN="/home/karel/.local/bin/konsave"
+if [ ! -x "$KONSAVE_BIN" ]; then
+    KONSAVE_BIN="/home/karel/.local/share/pipx/venvs/konsave/bin/konsave"
+fi
+
+PROFILES_DIR="/home/karel/.config/konsave/profiles"
+
+# Parse arguments
+theme_name=""
+theme_mode=""
+
+while getopts ":t:m:h" opt; do
+  case $opt in
+    t)
+      theme_name=$OPTARG
+      ;;
+    m)
+      theme_mode=$OPTARG
+      ;;
+    h)
+      usage
+      ;;
+    \?)
+      echo "Invalid option: -$OPTARG" >&2
+      exit 1
+      ;;
+    :)
+      echo "Option -$OPTARG requires an argument." >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [ -z "$theme_name" ] || [ -z "$theme_mode" ]; then
+    usage
+fi
+
+target_profile="$theme_name-$theme_mode"
+profile_dir="$PROFILES_DIR/$target_profile"
+
+# Check if profile exists
+if [ ! -d "$profile_dir" ]; then
+    echo "Error: Theme profile '$target_profile' not found in $PROFILES_DIR." >&2
+    usage
+fi
+
+# Function to update SDDM configuration file
+update_sddm_theme() {
+    local theme=$1
+    local sddm_config="/etc/sddm.conf.d/kde_settings.conf"
+    if [ -f "$sddm_config" ]; then
+        sudo /bin/sed -i "s/^Current=.*/Current=$theme/" "$sddm_config" 2>/dev/null
+    fi
+}
+
+# Function to resolve the appropriate Plasma desktop theme
+resolve_plasma_theme() {
+    local theme=$1
+    local mode=$2
+
+    case $theme in
+        *Ventura*)
+            [ "$mode" = "Dark" ] && echo "MacVentura-Dark" || echo "MacVentura-Light"
+            ;;
+        *Sonoma*)
+            [ "$mode" = "Dark" ] && echo "MacSonoma-Dark" || echo "MacSonoma-Light"
+            ;;
+        *Monterey*)
+            [ "$mode" = "Dark" ] && echo "Monterey-dark" || echo "Monterey"
+            ;;
+        *WhiteSur*)
+            if [ "$mode" = "Dark" ]; then
+                echo "WhiteSur-dark"
+            elif [ "$mode" = "Alt" ]; then
+                echo "WhiteSur-alt"
+            else
+                echo "WhiteSur"
+            fi
+            ;;
+        *Tahoe*|*GoldenGate*)
+            [ "$mode" = "Dark" ] && echo "MacVentura-Dark" || echo "MacVentura-Light"
+            ;;
+        *)
+            [ "$mode" = "Dark" ] && echo "breeze-dark" || echo "breeze-light"
+            ;;
+    esac
+}
+
+# Function to resolve the appropriate wallpaper image file
+resolve_wallpaper_file() {
+    local theme=$1
+    local mode=$2
+    local dir=""
+
+    case $theme in
+        *Ventura*)    dir="/home/karel/.local/share/wallpapers/MacVentura" ;;
+        *Monterey*)   dir="/home/karel/.local/share/wallpapers/Apple-Monterey" ;;
+        *WhiteSur*)   dir="/home/karel/.local/share/wallpapers/WhiteSur" ;;
+        *Sonoma*)     dir="/home/karel/.local/share/wallpapers/MacSonoma" ;;
+        *Tahoe*)      dir="/home/karel/.local/share/wallpapers/Tahoe.Dinamic" ;;
+        *GoldenGate*) dir="/home/karel/.local/share/wallpapers/MacGoldenGate" ;;
+    esac
+
+    local subfolder="images"
+    if [ "$mode" = "Dark" ]; then
+        subfolder="images_dark"
+    fi
+
+    local img=""
+    if [ -d "$dir/contents/$subfolder" ]; then
+        img=$(find "$dir/contents/$subfolder" -type f \( -name "*.jpg" -o -name "*.png" -o -name "*.webp" \) 2>/dev/null | head -n 1)
+    fi
+
+    if [ -z "$img" ] && [ -d "$dir/contents/images" ]; then
+        img=$(find "$dir/contents/images" -type f \( -name "*.jpg" -o -name "*.png" -o -name "*.webp" \) 2>/dev/null | head -n 1)
+    fi
+
+    echo "$img"
+}
+
+#*******************************************************************************************************************************
+# 1. Apply Konsave Profile
+echo "Applying Konsave profile: $target_profile..."
+"$KONSAVE_BIN" -a "$target_profile"
+
+#*******************************************************************************************************************************
+# 2. Extract and Enforce Window Decorations (Aurorae)
+decor_theme=$(kreadconfig5 --file "$profile_dir/configs/kwinrc" --group "org.kde.kdecoration2" --key "theme" 2>/dev/null)
+
+if [ -z "$decor_theme" ]; then
+    case $target_profile in
+        MacMonterey-Dark)  decor_theme="__aurorae__svg__Monterey-dark" ;;
+        MacMonterey-Light) decor_theme="__aurorae__svg__Monterey" ;;
+        MacWhiteSur-Dark)  decor_theme="__aurorae__svg__WhiteSur-dark" ;;
+        MacWhiteSur-Light) decor_theme="__aurorae__svg__WhiteSur" ;;
+        MacWhiteSur-Alt)   decor_theme="__aurorae__svg__WhiteSur" ;;
+        *Dark*)            decor_theme="__aurorae__svg__Mkos-BigSur-Night" ;;
+        *)                 decor_theme="__aurorae__svg__Mkos-BigSur" ;;
+    esac
+fi
+
+kwriteconfig5 --file kwinrc --group "org.kde.kdecoration2" --key "theme" "$decor_theme"
+qdbus org.kde.KWin /KWin reconfigure >/dev/null 2>&1
+
+#*******************************************************************************************************************************
+# 3. Apply Plasma Desktop Theme Live (Panels, Widgets, Applets, Popups)
+plasma_theme=$(resolve_plasma_theme "$theme_name" "$theme_mode")
+if [ -n "$plasma_theme" ]; then
+    plasma-apply-desktoptheme "$plasma_theme" >/dev/null 2>&1
+fi
+
+#*******************************************************************************************************************************
+# 4. Apply Kvantum Theme
+kvantumtheme=$(kreadconfig5 --file "$profile_dir/configs/Kvantum/kvantum.kvconfig" --group General --key theme 2>/dev/null)
+if [ -n "$kvantumtheme" ] && which kvantummanager >/dev/null 2>&1; then
+    kvantummanager --set "$kvantumtheme" >/dev/null 2>&1
+fi
+
+#*******************************************************************************************************************************
+# 5. Broadcast Qt / KDE Palette, Styles, and Fonts to Running Applications
+kcminit kcm_style >/dev/null 2>&1
+
+for i in 0 1 2 3 4 5 6; do
+    dbus-send --type=signal /KGlobalSettings org.kde.KGlobalSettings.notifyChange int32:$i int32:0 >/dev/null 2>&1
+done
+qdbus org.kde.kded5 /kded reconfigure >/dev/null 2>&1
+
+#*******************************************************************************************************************************
+# 6. Smooth Wallpaper Switch (Cross-Fade Transition)
+wallpaper_img=$(resolve_wallpaper_file "$theme_name" "$theme_mode")
+if [ -n "$wallpaper_img" ] && [ -f "$wallpaper_img" ]; then
+    plasma-apply-wallpaperimage "$wallpaper_img" >/dev/null 2>&1
+fi
+
+#*******************************************************************************************************************************
+# 7. Sync GTK & GNOME Preferences
+if [[ "$target_profile" =~ [Dd]ark ]]; then
+    gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark' >/dev/null 2>&1
+    gsettings set org.gnome.desktop.interface gtk-theme 'WhiteSur-Dark' >/dev/null 2>&1
+    qdbus org.kde.GtkConfig /GtkConfig setGtkTheme 'WhiteSur-Dark' >/dev/null 2>&1
+else
+    gsettings set org.gnome.desktop.interface color-scheme 'prefer-light' >/dev/null 2>&1
+    gsettings set org.gnome.desktop.interface gtk-theme 'WhiteSur-Light' >/dev/null 2>&1
+    qdbus org.kde.GtkConfig /GtkConfig setGtkTheme 'WhiteSur-Light' >/dev/null 2>&1
+fi
+
+#*******************************************************************************************************************************
+# 8. Update SDDM Theme
+update_sddm_theme "$target_profile"
+
+#*******************************************************************************************************************************
+# 9. Send Desktop Notification
+notify-send -a "Theme Switcher" -i "preferences-desktop-theme" "$theme_name" "Switched to $theme_mode mode live!"
+
+echo "Theme '$target_profile' applied successfully!"

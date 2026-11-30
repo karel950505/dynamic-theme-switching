@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch Global Theme changes made outside theme-toggle
+
+[Path]
+PathModified=%h/.config/kdeglobals
+Unit=theme-toggle-kcm-watch.service
+
+[Install]
+WantedBy=default.target

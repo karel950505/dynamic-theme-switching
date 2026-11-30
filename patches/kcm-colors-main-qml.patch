@@ -1,0 +1,62 @@
+--- a/contents/ui/main.qml
++++ b/contents/ui/main.qml
+@@ -15,6 +15,7 @@
+ import org.kde.kirigami 2.8 as Kirigami
+ import org.kde.newstuff 1.91 as NewStuff
+ import org.kde.kcm 1.5 as KCM
++import org.kde.kitemmodels 1.0
+ import org.kde.kquickcontrols 2.0 as KQuickControls
+ import org.kde.private.kcms.colors 1.0 as Private
+ 
+@@ -22,8 +23,49 @@
+     id: root
+     KCM.ConfigModule.quickHelp: i18n("This module lets you choose the color scheme.")
+ 
+-    view.model: kcm.filteredModel
+-    view.currentIndex: kcm.filteredModel.selectedSchemeIndex
++    readonly property var hiddenSchemeNames: [
++        "Breeze Classic", "Brisa clásica",
++        "Breeze Dark", "Brisa oscuro",
++        "Breeze Light", "Brisa claro"
++    ]
++
++    function isHiddenScheme(name) {
++        return root.hiddenSchemeNames.indexOf(name) !== -1;
++    }
++
++    function proxyRowForSourceRow(sourceRow) {
++        if (sourceRow < 0) {
++            return -1;
++        }
++        var proxyRow = 0;
++        var proxyCount = hiddenProxy.count;
++        for (var i = 0; i < sourceRow; ++i) {
++            var idx = hiddenProxy.sourceModel.index(i, 0);
++            if (idx.row < 0) {
++                break;
++            }
++            if (!root.isHiddenScheme(hiddenProxy.sourceModel.data(idx, Qt.DisplayRole))) {
++                proxyRow++;
++            }
++        }
++        return proxyRow;
++    }
++
++    KSortFilterProxyModel {
++        id: hiddenProxy
++        sourceModel: kcm.filteredModel
++        filterRowCallback: function(source_row, source_parent) {
++            var model = hiddenProxy.sourceModel;
++            if (!model) {
++                return true;
++            }
++            var idx = model.index(source_row, 0, source_parent);
++            return idx.row >= 0 && !root.isHiddenScheme(model.data(idx, Qt.DisplayRole));
++        }
++    }
++
++    view.model: hiddenProxy
++    view.currentIndex: root.proxyRowForSourceRow(kcm.filteredModel.selectedSchemeIndex)
+ 
+     Binding {
+         target: kcm.filteredModel

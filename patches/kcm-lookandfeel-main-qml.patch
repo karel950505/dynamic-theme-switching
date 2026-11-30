@@ -1,0 +1,69 @@
+--- a/contents/ui/main.qml
++++ b/contents/ui/main.qml
+@@ -13,6 +13,7 @@
+ import org.kde.newstuff 1.91 as NewStuff
+ import org.kde.kconfig 1.0 // for KAuthorized
+ import org.kde.kcm 1.3 as KCM
++import org.kde.kitemmodels 1.0
+ import org.kde.private.kcms.lookandfeel 1.0 as Private
+ 
+ KCM.GridViewKCM {
+@@ -20,6 +21,47 @@
+ 
+     KCM.ConfigModule.quickHelp: i18n("This module lets you choose the global look and feel.")
+ 
++    readonly property var hiddenThemeNames: [
++        "Breeze", "Brisa",
++        "Breeze Dark", "Brisa oscuro",
++        "Breeze Twilight", "Brisa crepúsculo"
++    ]
++
++    function isHiddenTheme(name) {
++        return root.hiddenThemeNames.indexOf(name) !== -1;
++    }
++
++    function proxyRowForSourceRow(sourceRow) {
++        if (sourceRow < 0) {
++            return -1;
++        }
++        var proxyRow = 0;
++        var proxyCount = hiddenProxy.count;
++        for (var i = 0; i < sourceRow; ++i) {
++            var idx = hiddenProxy.sourceModel.index(i, 0);
++            if (idx.row < 0) {
++                break;
++            }
++            if (!root.isHiddenTheme(hiddenProxy.sourceModel.data(idx, Qt.DisplayRole))) {
++                proxyRow++;
++            }
++        }
++        return proxyRow;
++    }
++
++    KSortFilterProxyModel {
++        id: hiddenProxy
++        sourceModel: kcm.lookAndFeelModel
++        filterRowCallback: function(source_row, source_parent) {
++            var model = hiddenProxy.sourceModel;
++            if (!model) {
++                return true;
++            }
++            var idx = model.index(source_row, 0, source_parent);
++            return idx.row >= 0 && !root.isHiddenTheme(model.data(idx, Qt.DisplayRole));
++        }
++    }
++
+     readonly property bool hasAppearance: currentThemeRole(Private.KCMLookandFeel.HasGlobalThemeRole)
+     readonly property bool hasLayout: currentThemeRole(Private.KCMLookandFeel.HasLayoutSettingsRole)
+                                         || currentThemeRole(Private.KCMLookandFeel.HasDesktopLayoutRole)
+@@ -47,8 +89,8 @@
+         }
+     }
+ 
+-    view.model: kcm.lookAndFeelModel
+-    view.currentIndex: kcm.pluginIndex(kcm.lookAndFeelSettings.lookAndFeelPackage)
++    view.model: hiddenProxy
++    view.currentIndex: root.proxyRowForSourceRow(kcm.pluginIndex(kcm.lookAndFeelSettings.lookAndFeelPackage))
+ 
+     KCM.SettingStateBinding {
+         configObject: kcm.lookAndFeelSettings

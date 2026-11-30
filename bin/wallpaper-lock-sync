@@ -1,0 +1,1324 @@
+#!/usr/bin/env bash
+# Mirror the current KDE Plasma desktop wallpaper to the lock screen, the
+# SDDM login screen, and the Plasma splash screen. Toggle state is stored in
+# ~/.local/state/wallpaper-lock-sync/enabled.
+
+set -uo pipefail
+
+SELF_NAME="wallpaper-lock-sync"
+STATE_DIR="${WLS_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/wallpaper-lock-sync}"
+FLAG_FILE="$STATE_DIR/enabled"
+LOG_FILE="$STATE_DIR/sync.log"
+LOCK_FILE="${WLS_LOCK_FILE:-kscreenlockerrc}"
+APPLETSRC="${WLS_APPLETSRC:-${XDG_CONFIG_HOME:-$HOME/.config}/plasma-org.kde.plasma.desktop-appletsrc}"
+SDDM_CONF="${WLS_SDDM_CONF:-/etc/sddm.conf}"
+SDDM_CONF_DIR="${WLS_SDDM_CONF_DIR:-/etc/sddm.conf.d}"
+SDDM_THEMES_DIR="${WLS_SDDM_THEMES_DIR:-/usr/share/sddm/themes}"
+SDDM_CACHE_DIR="${WLS_SDDM_CACHE_DIR:-/var/cache/wallpaper-lock-sync}"
+SDDM_HELPER="${WLS_SDDM_HELPER:-/usr/local/libexec/wallpaper-lock-sync-sddm}"
+SDDM_RUNNER="${WLS_SDDM_RUNNER:-pkexec}"
+SDDM_LAST_FILE="$STATE_DIR/sddm.last"
+SDDM_RETRY_FILE="$STATE_DIR/sddm.retry-after"
+SDDM_SYNC_RESULT=""
+SDDM_TARGET_THEME="${WLS_SDDM_THEME:-}"
+SDDM_TARGET_CURSOR="${WLS_SDDM_CURSOR:-}"
+SPLASH_THEME_ID="${WLS_SPLASH_THEME_ID:-org.karel.wallpaperlocksync.splash}"
+SPLASH_THEME_DIR="${WLS_SPLASH_THEME_DIR:-$HOME/.local/share/plasma/look-and-feel/$SPLASH_THEME_ID}"
+SPLASH_IMAGE="$SPLASH_THEME_DIR/contents/splash/images/background.jpg"
+SPLASH_PREVIEW="$SPLASH_THEME_DIR/contents/previews/splash.png"
+SPLASH_LAST_FILE="$STATE_DIR/splash.last"
+SPLASH_PREV_FILE="$STATE_DIR/splash.previous"
+SURFACES_MODE_FILE="$STATE_DIR/surfaces-mode"
+LEGACY_MODE_FILE="$STATE_DIR/splash-mode"
+THEME_WALLPAPER_FILE="$STATE_DIR/theme-wallpaper"
+FORCE_RESUME=0
+SDDM_RESET_BG=0
+SPLASH_SYNC_RESULT=""
+SPLASH_IMAGE_WIDTH=2560
+SPLASH_IMAGE_HEIGHT=1440
+SPLASH_STYLE_VERSION="v1-blur20-dark24"
+KSPLASH_FILE="${WLS_KSPLASH_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/ksplashrc}"
+KSPLASH_DEFAULTS="${WLS_KSPLASH_DEFAULTS:-${XDG_CONFIG_HOME:-$HOME/.config}/kdedefaults/ksplashrc}"
+KDE_GLOBALS="${WLS_KDE_GLOBALS:-${XDG_CONFIG_HOME:-$HOME/.config}/kdeglobals}"
+PLASMARC="${WLS_PLASMARC:-${XDG_CONFIG_HOME:-$HOME/.config}/plasmarc}"
+
+if command -v kreadconfig6 >/dev/null 2>&1; then KREAD=kreadconfig6; else KREAD=kreadconfig5; fi
+if command -v kwriteconfig6 >/dev/null 2>&1; then KWRITE=kwriteconfig6; else KWRITE=kwriteconfig5; fi
+if command -v qdbus6 >/dev/null 2>&1; then QDBUS=qdbus6; else QDBUS=qdbus; fi
+
+mkdir -p "$STATE_DIR" 2>/dev/null || true
+
+log() {
+    local msg
+    msg="$(date '+%Y-%m-%d %H:%M:%S') $*"
+    [[ -d "$STATE_DIR" ]] || return 0
+    printf '%s\n' "$msg" >> "$LOG_FILE" 2>/dev/null || true
+    if [[ -f "$LOG_FILE" ]] && (( $(stat -c %s "$LOG_FILE" 2>/dev/null || echo 0) > 102400 )); then
+        tail -n 500 "$LOG_FILE" > "$LOG_FILE.tmp" 2>/dev/null && mv "$LOG_FILE.tmp" "$LOG_FILE" 2>/dev/null || true
+    fi
+}
+
+notify() {
+    local title="$1" body="${2:-}" urgency="${3:-normal}"
+    [[ "${WLS_NO_NOTIFY:-0}" == 1 ]] && return 0
+    command -v notify-send >/dev/null 2>&1 || return 0
+    local icon="preferences-desktop-wallpaper"
+    [[ "$urgency" == "critical" ]] && icon="dialog-warning"
+    notify-send -a "Wallpaper Sync" -u "$urgency" -i "$icon" "$title" "$body" >/dev/null 2>&1 || true
+}
+
+notify_error() {
+    local stamp="$STATE_DIR/last-error-notify"
+    local now last=0
+    now="$(date +%s)"
+    [[ -f "$stamp" ]] && last="$(cat "$stamp" 2>/dev/null || echo 0)"
+    [[ "$last" =~ ^[0-9]+$ ]] || last=0
+    if (( now - last >= 3600 )); then
+        notify "$1" "$2" critical
+        printf '%s\n' "$now" > "$stamp" 2>/dev/null || true
+    fi
+}
+
+is_enabled() { [[ -e "$FLAG_FILE" ]]; }
+
+TOGGLE_LOCK_FILE="${WLS_TOGGLE_LOCK_FILE:-${XDG_STATE_HOME:-$HOME/.local/state}/theme-toggle/toggle.lock}"
+FROM_TOGGLE=0
+
+# True while theme-toggle is mid-switch; watcher-triggered syncs must not read
+# half-written configuration, theme-toggle starts its own sync when it is done.
+toggle_in_progress() {
+    [[ "$FROM_TOGGLE" == 1 ]] && return 1
+    [[ -e "$TOGGLE_LOCK_FILE" ]] || return 1
+    command -v flock >/dev/null 2>&1 || return 1
+    local lock_free=1
+    {
+        flock -n 8 || lock_free=0
+    } 8<"$TOGGLE_LOCK_FILE" 2>/dev/null || return 1
+    (( lock_free == 0 ))
+}
+
+sddm_current_theme() {
+    local f val theme=""
+    for f in "$SDDM_CONF" "$SDDM_CONF_DIR"/*.conf; do
+        [[ -f "$f" ]] || continue
+        val="$("$KREAD" --file "$f" --group Theme --key Current 2>/dev/null || true)"
+        [[ -n "$val" ]] && theme="$val"
+    done
+    printf '%s\n' "$theme"
+}
+
+local_path_from_url() {
+    local value="$1"
+    case "$value" in
+        file://*)
+            if command -v python3 >/dev/null 2>&1; then
+                python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.argv[1]))' "${value#file://}"
+            else
+                printf '%s\n' "${value#file://}"
+            fi
+            ;;
+        *)
+            printf '%s\n' "$value"
+            ;;
+    esac
+}
+
+wallpaper_package_dir() {
+    local value="$1" path dir
+    path="$(local_path_from_url "$value")"
+    [[ -n "$path" ]] || return 1
+    [[ "$path" == "/" ]] || path="${path%/}"
+
+    if [[ -d "$path" ]]; then
+        dir="$path"
+    elif [[ -f "$path" ]]; then
+        dir="$(dirname -- "$path")"
+    else
+        return 1
+    fi
+
+    while [[ -n "$dir" && "$dir" != "/" ]]; do
+        if [[ -d "$dir/contents/images" ]] && { [[ -f "$dir/metadata.json" ]] || [[ -f "$dir/metadata.desktop" ]]; }; then
+            printf '%s\n' "$dir"
+            return 0
+        fi
+        dir="$(dirname -- "$dir")"
+    done
+
+    return 1
+}
+
+theme_variant() {
+    local lookandfeel scheme plasma value lower
+    lookandfeel="$("$KREAD" --file "$KDE_GLOBALS" --group KDE --key LookAndFeelPackage 2>/dev/null || true)"
+    scheme="$("$KREAD" --file "$KDE_GLOBALS" --group General --key ColorScheme 2>/dev/null || true)"
+    plasma="$("$KREAD" --file "$PLASMARC" --group Theme --key name 2>/dev/null || true)"
+
+    for value in "$lookandfeel" "$scheme" "$plasma"; do
+        lower="${value,,}"
+        case "$lower" in
+            *dark* | *night* | *black* | *midnight* | *noir*)
+                printf 'dark\n'
+                return 0
+                ;;
+        esac
+    done
+
+    for value in "$lookandfeel" "$scheme" "$plasma"; do
+        lower="${value,,}"
+        case "$lower" in
+            *light* | *white* | *day*)
+                printf 'light\n'
+                return 0
+                ;;
+        esac
+    done
+
+    printf 'light\n'
+}
+
+select_largest_image() {
+    local dir="$1" best="" best_area=-1 file area
+    [[ -d "$dir" ]] || return 1
+
+    while IFS= read -r -d '' file; do
+        area=0
+        if command -v identify >/dev/null 2>&1; then
+            area="$(identify -format '%[fx:w*h]' "$file" 2>/dev/null | head -n 1)"
+            [[ "$area" =~ ^[0-9]+$ ]] || area=0
+        fi
+        if (( area == 0 )); then
+            area="$(stat -c '%s' -- "$file" 2>/dev/null || echo 0)"
+            [[ "$area" =~ ^[0-9]+$ ]] || area=0
+        fi
+        if (( area > best_area )); then
+            best_area=$area
+            best="$file"
+        fi
+    done < <(
+        find "$dir" -type f \
+            \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' \
+            -o -iname '*.webp' -o -iname '*.bmp' -o -iname '*.tif' \
+            -o -iname '*.tiff' -o -iname '*.avif' \) \
+            -print0 2>/dev/null
+    )
+
+    [[ -n "$best" ]] || return 1
+    printf '%s\n' "$best"
+}
+
+resolve_wallpaper_image() {
+    local value="$1" src variant best candidate
+    local -a candidates=()
+    src="$(local_path_from_url "$value")"
+    [[ -n "$src" ]] || return 1
+    [[ "$src" == "/" ]] || src="${src%/}"
+
+    if [[ -e "$src" ]] && command -v readlink >/dev/null 2>&1; then
+        src="$(readlink -f -- "$src" 2>/dev/null || printf '%s\n' "$src")"
+    fi
+
+    if [[ -f "$src" ]]; then
+        printf '%s\n' "$src"
+        return 0
+    fi
+    if [[ ! -d "$src" ]]; then
+        printf '%s\n' "$src"
+        return 0
+    fi
+
+    variant="$(theme_variant)"
+    if [[ "$variant" == "dark" ]]; then
+        candidates+=("$src/contents/images_dark" "$src/contents/images")
+    else
+        candidates+=("$src/contents/images" "$src/contents/images_dark")
+    fi
+
+    for candidate in "${candidates[@]}"; do
+        [[ -d "$candidate" ]] || continue
+        if best="$(select_largest_image "$candidate")"; then
+            printf '%s\n' "$best"
+            return 0
+        fi
+    done
+
+    if best="$(select_largest_image "$src")"; then
+        printf '%s\n' "$best"
+        return 0
+    fi
+
+    printf '%s\n' "$src"
+}
+
+sddm_name_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
+
+sddm_helper_available() {
+    if [[ ! -x "$SDDM_HELPER" ]]; then
+        log "sddm sync failed: helper is not installed ($SDDM_HELPER)"
+        notify_error "SDDM sync failed" "The privileged SDDM helper is not installed."
+        return 1
+    fi
+    if ! command -v "$SDDM_RUNNER" >/dev/null 2>&1; then
+        log "sddm sync failed: runner not found ($SDDM_RUNNER)"
+        notify_error "SDDM sync failed" "The privileged runner used for SDDM is not available."
+        return 1
+    fi
+    return 0
+}
+
+sddm_switch_theme() {
+    local theme="$1" current
+    local -a extra=()
+    if [[ -z "$theme" ]]; then
+        return 0
+    fi
+    if ! sddm_name_ok "$theme" || [[ ! -d "$SDDM_THEMES_DIR/$theme" ]]; then
+        log "sddm theme switch skipped: theme not installed ($theme)"
+        SDDM_SYNC_RESULT="skipped"
+        return 0
+    fi
+    current="$(sddm_current_theme)"
+    if [[ -n "$SDDM_TARGET_CURSOR" ]]; then
+        extra=(--cursor "$SDDM_TARGET_CURSOR")
+    fi
+    [[ "$SDDM_RESET_BG" == 1 ]] && extra+=(--reset-background)
+    if [[ "$current" == "$theme" && ${#extra[@]} -eq 0 ]]; then
+        return 0
+    fi
+    sddm_helper_available || { SDDM_SYNC_RESULT="failed"; return 1; }
+    if "$SDDM_RUNNER" "$SDDM_HELPER" --theme "$theme" "${extra[@]}" >/dev/null 2>&1; then
+        SDDM_SYNC_RESULT="ok"
+        [[ "$current" == "$theme" ]] || log "sddm theme switched: $current -> $theme"
+        return 0
+    fi
+    log "sddm theme switch failed: helper returned an error ($theme)"
+    SDDM_SYNC_RESULT="failed"
+    notify_error "SDDM switch failed" "Could not switch the SDDM login theme to $theme."
+    return 1
+}
+
+sddm_sync() {
+    local image="$1" src theme theme_conf current_bg key last_key now retry_after active
+    local explicit=0
+    local -a extra=()
+    src="$(local_path_from_url "$image")"
+    [[ -n "$SDDM_TARGET_THEME" ]] && explicit=1
+
+    if [[ ! -f "$src" ]]; then
+        log "sddm sync skipped: not a regular image file ($src)"
+        SDDM_SYNC_RESULT="skipped"
+        sddm_switch_theme "$SDDM_TARGET_THEME" || true
+        return 0
+    fi
+
+    active="$(sddm_current_theme)"
+    theme="${SDDM_TARGET_THEME:-$active}"
+    if [[ -z "$theme" ]]; then
+        log "sddm sync failed: could not determine the active theme"
+        SDDM_SYNC_RESULT="failed"
+        notify_error "SDDM sync failed" "Could not determine the active SDDM theme."
+        return 1
+    fi
+    if ! sddm_name_ok "$theme" || [[ ! -d "$SDDM_THEMES_DIR/$theme" ]]; then
+        log "sddm sync skipped: theme not installed ($theme)"
+        SDDM_SYNC_RESULT="skipped"
+        return 0
+    fi
+
+    theme_conf="$SDDM_THEMES_DIR/$theme/theme.conf.user"
+    current_bg="$("$KREAD" --file "$theme_conf" --group General --key background 2>/dev/null || true)"
+    key="$theme|$src|$(stat -c '%s|%Y' -- "$src" 2>/dev/null || true)"
+    last_key="$(cat "$SDDM_LAST_FILE" 2>/dev/null || true)"
+
+    if [[ "$key" == "$last_key" && "$current_bg" == "$SDDM_CACHE_DIR"/background.* \
+        && "$active" == "$theme" ]]; then
+        SDDM_SYNC_RESULT="unchanged"
+        return 0
+    fi
+
+    now="$(date +%s)"
+    retry_after="$(cat "$SDDM_RETRY_FILE" 2>/dev/null || echo 0)"
+    [[ "$retry_after" =~ ^[0-9]+$ ]] || retry_after=0
+    if (( explicit == 0 && now < retry_after )); then
+        SDDM_SYNC_RESULT="failed"
+        return 1
+    fi
+
+    sddm_helper_available || { SDDM_SYNC_RESULT="failed"; return 1; }
+
+    if (( explicit )); then
+        extra+=(--theme "$theme")
+    fi
+    [[ -n "$SDDM_TARGET_CURSOR" ]] && extra+=(--cursor "$SDDM_TARGET_CURSOR")
+
+    if "$SDDM_RUNNER" "$SDDM_HELPER" "${extra[@]}" "$src" >/dev/null 2>&1; then
+        printf '%s\n' "$key" > "$SDDM_LAST_FILE" 2>/dev/null || true
+        rm -f "$SDDM_RETRY_FILE" 2>/dev/null || true
+        SDDM_SYNC_RESULT="ok"
+        [[ "$active" == "$theme" ]] || log "sddm theme switched: $active -> $theme"
+        log "sddm synced theme=$theme source=$src"
+        return 0
+    fi
+
+    printf '%s\n' "$(( now + 300 ))" > "$SDDM_RETRY_FILE" 2>/dev/null || true
+    log "sddm sync failed: helper returned an error"
+    SDDM_SYNC_RESULT="failed"
+    notify_error "SDDM sync failed" "Could not update the SDDM login screen background."
+    return 1
+}
+
+splash_config_theme() {
+    local f val theme=""
+    for f in "$KSPLASH_DEFAULTS" "$KSPLASH_FILE"; do
+        [[ -f "$f" ]] || continue
+        val="$("$KREAD" --file "$f" --group KSplash --key Theme 2>/dev/null || true)"
+        [[ -n "$val" ]] && theme="$val"
+    done
+    printf '%s\n' "$theme"
+}
+
+splash_generate_previews() {
+    [[ -f "$SPLASH_IMAGE" ]] || return 0
+    command -v convert >/dev/null 2>&1 || return 0
+    convert "$SPLASH_IMAGE" -resize '512x288^' -gravity center -extent 512x288 \
+        -strip "$SPLASH_PREVIEW" 2>/dev/null || true
+    cp -f "$SPLASH_PREVIEW" "$SPLASH_THEME_DIR/contents/previews/preview.png" 2>/dev/null || true
+    convert "$SPLASH_IMAGE" -resize '1920x1080^' -gravity center -extent 1920x1080 \
+        -strip -quality 88 "$SPLASH_THEME_DIR/contents/previews/fullscreenpreview.jpg" 2>/dev/null || true
+}
+
+install_splash_theme() {
+    local asset_dir="" candidate
+    for candidate in \
+        "$HOME/.local/share/plasma/look-and-feel/com.github.vinceliuice.MacVentura-Dark/contents/splash" \
+        "$HOME/.local/share/plasma/look-and-feel/com.github.vinceliuice.MacVentura-Light/contents/splash" \
+        "$HOME/.local/share/plasma/look-and-feel/com.github.vinceliuice.MacTahoe-Dark/contents/splash" \
+        "$HOME/.local/share/plasma/look-and-feel/com.github.vinceliuice.WhiteSur-dark/contents/splash"; do
+        if [[ -f "$candidate/images/logo.svg" ]]; then
+            asset_dir="$candidate"
+            break
+        fi
+    done
+
+    if ! mkdir -p "$SPLASH_THEME_DIR/contents/splash/images" "$SPLASH_THEME_DIR/contents/previews"; then
+        log "splash install failed: could not create $SPLASH_THEME_DIR"
+        notify_error "Welcome screen failed" "Could not create the dynamic splash theme."
+        return 1
+    fi
+
+    if [[ -n "$asset_dir" ]]; then
+        cp -f "$asset_dir/images/logo.svg" "$SPLASH_THEME_DIR/contents/splash/images/logo.svg" 2>/dev/null || true
+        for candidate in "$asset_dir"/images/loading-*.svg; do
+            [[ -f "$candidate" ]] || continue
+            cp -f "$candidate" "$SPLASH_THEME_DIR/contents/splash/images/" 2>/dev/null || true
+        done
+    fi
+
+    cat > "$SPLASH_THEME_DIR/contents/splash/Splash.qml" <<'QML'
+import QtQuick 2.5
+
+Rectangle {
+    id: root
+    color: "black"
+
+    property int stage
+
+    onStageChanged: {
+        if (stage == 1) {
+            introAnimation.running = true
+        }
+    }
+
+    Image {
+        id: background
+        anchors.fill: parent
+        source: "images/background.jpg"
+        fillMode: Image.PreserveAspectCrop
+        asynchronous: true
+    }
+
+    Rectangle {
+        anchors.fill: parent
+        gradient: Gradient {
+            GradientStop { position: 0.0; color: "#26000000" }
+            GradientStop { position: 0.55; color: "#33000000" }
+            GradientStop { position: 1.0; color: "#66000000" }
+        }
+    }
+
+    Item {
+        id: content
+        anchors.fill: parent
+        opacity: 0
+        TextMetrics {
+            id: units
+            text: "M"
+            property int gridUnit: boundingRect.height
+            property int largeSpacing: units.gridUnit
+            property int smallSpacing: Math.max(2, gridUnit/4)
+        }
+
+        Image {
+            id: logo
+            property real size: units.gridUnit * 8
+            anchors.centerIn: parent
+            source: "images/logo.svg"
+        }
+
+        Image {
+            id: busyIndicator
+            y: parent.height - (parent.height - logo.y) / 2 - height/2
+            anchors.horizontalCenter: parent.horizontalCenter
+            source: "images/loading-00.svg"
+            sourceSize.height: units.gridUnit * 1.5
+            sourceSize.width: units.gridUnit * 1.5
+            RotationAnimator on rotation {
+                id: rotationAnimator
+                from: 0
+                to: 360
+                duration: 800
+                loops: Animation.Infinite
+            }
+        }
+    }
+
+    OpacityAnimator {
+        id: introAnimation
+        running: false
+        target: content
+        from: 0
+        to: 1
+        duration: 1000
+        easing.type: Easing.InOutQuad
+    }
+}
+QML
+
+    cat > "$SPLASH_THEME_DIR/metadata.desktop" <<'DESKTOP'
+[Desktop Entry]
+Name=Wallpaper Sync (Dynamic)
+Name[es]=Sincronización de fondo (dinámica)
+Comment=Dynamic splash screen generated from the current wallpaper
+Comment[es]=Pantalla de bienvenida dinámica generada desde el fondo actual
+Encoding=UTF-8
+Type=Service
+X-KDE-ServiceTypes=Plasma/LookAndFeel
+X-KDE-PluginInfo-Name=org.karel.wallpaperlocksync.splash
+X-KDE-PluginInfo-EnabledByDefault=false
+X-KDE-PluginInfo-Author=Karel
+X-KDE-PluginInfo-License=GPL-3.0
+X-KDE-PluginInfo-Version=1.0
+X-KDE-fallbackPackage=org.kde.breeze.desktop
+Hidden=true
+DESKTOP
+
+    cat > "$SPLASH_THEME_DIR/metadata.json" <<'JSON'
+{
+    "KPackageStructure": "Plasma/LookAndFeel",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Karel"
+            }
+        ],
+        "Description": "Dynamic splash screen generated from the current wallpaper",
+        "EnabledByDefault": false,
+        "Id": "org.karel.wallpaperlocksync.splash",
+        "License": "GPL-3.0",
+        "Name": "Wallpaper Sync (Dynamic)",
+        "Version": "1.0"
+    },
+    "Hidden": true,
+    "X-KDE-fallbackPackage": "org.kde.breeze.desktop",
+    "X-Plasma-APIVersion": "2"
+}
+JSON
+
+    if [[ ! -f "$SPLASH_THEME_DIR/contents/splash/images/logo.svg" ]]; then
+        log "splash install warning: logo asset not found"
+    fi
+
+    splash_generate_previews
+    kbuildsycoca5 --noincremental >/dev/null 2>&1 || true
+    return 0
+}
+
+select_splash_theme() {
+    local current
+    current="$(splash_config_theme)"
+    if [[ -n "$current" && "$current" != "$SPLASH_THEME_ID" && ! -f "$SPLASH_PREV_FILE" ]]; then
+        printf '%s\n' "$current" > "$SPLASH_PREV_FILE" 2>/dev/null || true
+    fi
+
+    if ! "$KWRITE" --file "$KSPLASH_FILE" --group KSplash --key Engine KSplashQML >/dev/null 2>&1; then
+        log "splash select failed: could not write Engine"
+        return 1
+    fi
+    if ! "$KWRITE" --file "$KSPLASH_FILE" --group KSplash --key Theme "$SPLASH_THEME_ID" >/dev/null 2>&1; then
+        log "splash select failed: could not write Theme"
+        return 1
+    fi
+    log "splash theme selected: $SPLASH_THEME_ID"
+    return 0
+}
+
+# "synced": lock screen, SDDM background and splash mirror the desktop wallpaper.
+# "theme": they show the applied theme's own images and sync leaves them alone
+# (theme-toggle decides the mode; a manual wallpaper change resumes syncing).
+surfaces_mode() {
+    local mode
+    mode="$(cat "$SURFACES_MODE_FILE" 2>/dev/null || cat "$LEGACY_MODE_FILE" 2>/dev/null || true)"
+    [[ "$mode" == "theme" ]] && printf 'theme\n' || printf 'synced\n'
+}
+splash_mode() { surfaces_mode; }
+
+set_surfaces_mode() {
+    case "$1" in
+        synced | theme) ;;
+        *) return 1 ;;
+    esac
+    mkdir -p "$STATE_DIR" 2>/dev/null || true
+    printf '%s\n' "$1" > "$SURFACES_MODE_FILE.tmp" && mv -f "$SURFACES_MODE_FILE.tmp" "$SURFACES_MODE_FILE"
+    rm -f "$LEGACY_MODE_FILE" 2>/dev/null || true
+    [[ "$1" == "synced" ]] && rm -f "$THEME_WALLPAPER_FILE" 2>/dev/null
+    return 0
+}
+set_splash_mode() { set_surfaces_mode "$@"; }
+
+ensure_splash_selected() {
+    is_enabled || return 0
+    [[ "$(splash_mode)" == "synced" ]] || return 0
+    [[ -f "$SPLASH_IMAGE" ]] || return 0
+    [[ "$(splash_config_theme)" == "$SPLASH_THEME_ID" ]] && return 0
+    select_splash_theme
+}
+
+splash_sync() {
+    local image="$1" src key last tmp
+    src="$(local_path_from_url "$image")"
+
+    if [[ ! -f "$src" ]]; then
+        log "splash sync skipped: not a regular image file ($src)"
+        SPLASH_SYNC_RESULT="skipped"
+        return 0
+    fi
+
+    if ! command -v convert >/dev/null 2>&1; then
+        log "splash sync failed: ImageMagick convert not found"
+        SPLASH_SYNC_RESULT="failed"
+        notify_error "Welcome screen failed" "ImageMagick is required to generate the splash background."
+        return 1
+    fi
+
+    if [[ ! -f "$SPLASH_THEME_DIR/contents/splash/Splash.qml" ]]; then
+        if ! install_splash_theme; then
+            SPLASH_SYNC_RESULT="failed"
+            return 1
+        fi
+    fi
+
+    key="$SPLASH_STYLE_VERSION|$src|$(stat -c '%s|%Y' -- "$src" 2>/dev/null || true)"
+    last="$(cat "$SPLASH_LAST_FILE" 2>/dev/null || true)"
+    if [[ "$key" == "$last" && -f "$SPLASH_IMAGE" ]]; then
+        SPLASH_SYNC_RESULT="unchanged"
+        return 0
+    fi
+
+    tmp="$(mktemp --suffix=.jpg "$SPLASH_THEME_DIR/contents/splash/images/.background.XXXXXX")" || {
+        log "splash sync failed: could not create a temporary file"
+        SPLASH_SYNC_RESULT="failed"
+        notify_error "Welcome screen failed" "Could not create the generated splash image."
+        return 1
+    }
+
+    if ! convert "$src" -auto-orient -resize "${SPLASH_IMAGE_WIDTH}x${SPLASH_IMAGE_HEIGHT}^" \
+        -gravity center -extent "${SPLASH_IMAGE_WIDTH}x${SPLASH_IMAGE_HEIGHT}" \
+        -blur 0x20 -fill black -colorize 24% -strip -quality 90 "$tmp" 2>/dev/null; then
+        rm -f "$tmp" 2>/dev/null || true
+        log "splash sync failed: convert returned an error"
+        SPLASH_SYNC_RESULT="failed"
+        notify_error "Welcome screen failed" "Could not generate the splash background."
+        return 1
+    fi
+
+    chmod 644 "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "$SPLASH_IMAGE"
+    printf '%s\n' "$key" > "$SPLASH_LAST_FILE" 2>/dev/null || true
+    splash_generate_previews
+    SPLASH_SYNC_RESULT="ok"
+    log "splash synced source=$src"
+    return 0
+}
+
+query_desktop() {
+    local attempts=12 out
+    local i
+    for ((i = 0; i < attempts; i++)); do
+        out="$("$QDBUS" org.kde.plasmashell /PlasmaShell \
+            org.kde.PlasmaShell.evaluateScript '
+var ds = desktops();
+if (ds.length === 0) {
+    print("WLS_ERROR=no-desktop\n");
+} else {
+    var d = ds[0];
+    d.currentConfigGroup = ["Wallpaper", d.wallpaperPlugin, "General"];
+    print("WLS_ID=" + d.id + "\n");
+    print("WLS_PLUGIN=" + d.wallpaperPlugin + "\n");
+    print("WLS_IMAGE=" + d.readConfig("Image") + "\n");
+    print("WLS_PREVIEW=" + d.readConfig("PreviewImage") + "\n");
+    print("WLS_FILLMODE=" + d.readConfig("FillMode") + "\n");
+    print("WLS_COLOR=" + d.readConfig("Color") + "\n");
+    print("WLS_BLUR=" + d.readConfig("Blur") + "\n");
+}
+' 2>/dev/null)"
+
+        if [[ -n "$out" ]]; then
+            if [[ "$out" == WLS_ERROR=* ]]; then
+                return 1
+            fi
+            printf '%s\n' "$out"
+            return 0
+        fi
+        sleep 0.25
+    done
+    return 1
+}
+
+appletsrc_wallpaper_for_id() {
+    local id="$1" plugin image
+    [[ -n "$id" && -f "$APPLETSRC" ]] || return 1
+    plugin="$("$KREAD" --file "$APPLETSRC" --group Containments --group "$id" --key wallpaperplugin 2>/dev/null || true)"
+    [[ -n "$plugin" ]] || return 1
+    image="$("$KREAD" --file "$APPLETSRC" --group Containments --group "$id" --group Wallpaper --group "$plugin" --group General --key Image 2>/dev/null || true)"
+    printf 'WLS_FILE_PLUGIN=%s\n' "$plugin"
+    printf 'WLS_FILE_IMAGE=%s\n' "$image"
+}
+
+appletsrc_first_desktop_id() {
+    local id formfactor plugin
+    [[ -f "$APPLETSRC" ]] || return 1
+    while IFS= read -r id; do
+        [[ "$id" =~ ^[0-9]+$ ]] || continue
+        formfactor="$("$KREAD" --file "$APPLETSRC" --group Containments --group "$id" --key formfactor 2>/dev/null || true)"
+        [[ -z "$formfactor" || "$formfactor" == "0" ]] || continue
+        plugin="$("$KREAD" --file "$APPLETSRC" --group Containments --group "$id" --key wallpaperplugin 2>/dev/null || true)"
+        [[ -n "$plugin" && "$plugin" != "org.kde.plasma.private.systemtray" ]] || continue
+        printf '%s\n' "$id"
+        return 0
+    done < <(
+        sed -nE 's/^\[Containments\]\[([0-9]+)\]$/\1/p' "$APPLETSRC" \
+            | sort -n -u
+    )
+    return 1
+}
+
+plasmarc_first_wallpaper() {
+    local value first
+    value="$("$KREAD" --file "$PLASMARC" --group Wallpapers --key usersWallpapers 2>/dev/null || true)"
+    [[ -n "$value" ]] || return 1
+    first="${value%%,*}"
+    first="${first#"${first%%[![:space:]]*}"}"
+    first="${first%"${first##*[![:space:]]}"}"
+    [[ -n "$first" ]] || return 1
+    printf '%s\n' "$first"
+}
+
+# Sets CHOSEN_* for the wallpaper that should be mirrored. The appletsrc file
+# is authoritative for the active containment: Konsave can copy a profile
+# while plasmashell still has the previous config in memory. When the profile
+# has an empty Image (some MacVentura/MacSonoma snapshots do), use the lock
+# screen's image as the fallback instead of the stale live wallpaper.
+choose_wallpaper() {
+    local live_id="$1" live_plugin="$2" live_image="$3"
+    local file_id="" file_state="" file_plugin="" file_image=""
+    local fallback=""
+
+    CHOSEN_PLUGIN=""
+    CHOSEN_IMAGE=""
+    CHOSEN_SOURCE=""
+    CHOSEN_FILE_ID=""
+    CHOSEN_FILE_PLUGIN=""
+
+    if [[ -n "$live_id" ]] && file_state="$(appletsrc_wallpaper_for_id "$live_id" 2>/dev/null)"; then
+        file_id="$live_id"
+    else
+        file_id="$(appletsrc_first_desktop_id 2>/dev/null || true)"
+        if [[ -n "$file_id" ]]; then
+            file_state="$(appletsrc_wallpaper_for_id "$file_id" 2>/dev/null || true)"
+        fi
+    fi
+
+    if [[ -n "$file_state" ]]; then
+        file_plugin="$(sed -n 's/^WLS_FILE_PLUGIN=//p' <<< "$file_state" | head -n 1)"
+        file_image="$(sed -n 's/^WLS_FILE_IMAGE=//p' <<< "$file_state" | head -n 1)"
+        CHOSEN_FILE_ID="$file_id"
+        CHOSEN_FILE_PLUGIN="$file_plugin"
+    fi
+
+    if [[ -n "$file_plugin" ]]; then
+        if [[ -n "$file_image" ]]; then
+            CHOSEN_PLUGIN="$file_plugin"
+            CHOSEN_IMAGE="$file_image"
+            CHOSEN_SOURCE="appletsrc"
+            return 0
+        fi
+
+        fallback="$(read_lock_key Image)"
+        if [[ -n "$fallback" ]]; then
+            CHOSEN_PLUGIN="$file_plugin"
+            CHOSEN_IMAGE="$fallback"
+            CHOSEN_SOURCE="lock"
+            return 0
+        fi
+
+        fallback="$(plasmarc_first_wallpaper 2>/dev/null || true)"
+        if [[ -n "$fallback" ]]; then
+            CHOSEN_PLUGIN="$file_plugin"
+            CHOSEN_IMAGE="$fallback"
+            CHOSEN_SOURCE="plasmarc"
+            return 0
+        fi
+
+        if [[ -n "$live_image" ]]; then
+            CHOSEN_PLUGIN="$file_plugin"
+            CHOSEN_IMAGE="$live_image"
+            CHOSEN_SOURCE="desktop"
+            return 0
+        fi
+
+        CHOSEN_PLUGIN="$file_plugin"
+        CHOSEN_SOURCE="appletsrc"
+        return 1
+    fi
+
+    if [[ -n "$live_image" ]]; then
+        CHOSEN_PLUGIN="$live_plugin"
+        CHOSEN_IMAGE="$live_image"
+        CHOSEN_SOURCE="desktop"
+        return 0
+    fi
+
+    fallback="$(read_lock_key Image)"
+    if [[ -n "$fallback" ]]; then
+        CHOSEN_PLUGIN="$live_plugin"
+        CHOSEN_IMAGE="$fallback"
+        CHOSEN_SOURCE="lock"
+        return 0
+    fi
+
+    fallback="$(plasmarc_first_wallpaper 2>/dev/null || true)"
+    if [[ -n "$fallback" ]]; then
+        CHOSEN_PLUGIN="$live_plugin"
+        CHOSEN_IMAGE="$fallback"
+        CHOSEN_SOURCE="plasmarc"
+        return 0
+    fi
+
+    return 1
+}
+
+repair_desktop_wallpaper() {
+    local image="$1" live_plugin="$2" live_image="$3"
+    local file_id="$4" file_plugin="$5" source="$6"
+    local desktop_plugin package image_path live_path file_current file_path quoted script
+
+    [[ -n "$image" ]] || return 1
+    desktop_plugin="${live_plugin:-$file_plugin}"
+    if [[ "$desktop_plugin" == "org.kde.image" || "$desktop_plugin" == "a2n.blur" ]]; then
+        if package="$(wallpaper_package_dir "$image")"; then
+            image="$package"
+        fi
+    fi
+    image_path="$(local_path_from_url "$image")"
+    live_path="$(local_path_from_url "$live_image")"
+    file_path=""
+    if [[ -n "$file_id" && -n "$file_plugin" ]]; then
+        file_current="$("$KREAD" --file "$APPLETSRC" --group Containments \
+            --group "$file_id" --group Wallpaper --group "$file_plugin" \
+            --group General --key Image 2>/dev/null || true)"
+        file_path="$(local_path_from_url "$file_current")"
+    fi
+    if [[ "$image_path" == "$live_path" && "$image_path" == "$file_path" && -n "$live_plugin" ]]; then
+        return 0
+    fi
+
+    if [[ -n "$file_id" && -n "$file_plugin" ]]; then
+        "$KWRITE" --file "$APPLETSRC" --group Containments --group "$file_id" \
+            --group Wallpaper --group "$file_plugin" --group General \
+            --key Image "$image" >/dev/null 2>&1 || true
+        "$KWRITE" --file "$APPLETSRC" --group Containments --group "$file_id" \
+            --group Wallpaper --group "$file_plugin" --group General \
+            --key PreviewImage null >/dev/null 2>&1 || true
+    fi
+
+    if [[ -n "$live_plugin" ]]; then
+        quoted="$(printf '%s' "$image" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+        script="var ds = desktops();
+if (ds.length > 0) {
+    var d = ds[0];
+    d.currentConfigGroup = [\"Wallpaper\", \"$live_plugin\", \"General\"];
+    d.writeConfig(\"Image\", \"$quoted\");
+    d.writeConfig(\"PreviewImage\", \"null\");
+}"
+        if "$QDBUS" org.kde.plasmashell /PlasmaShell \
+            org.kde.PlasmaShell.evaluateScript "$script" >/dev/null 2>&1; then
+            log "desktop wallpaper repaired source=$source image=$image"
+            return 0
+        fi
+        log "desktop wallpaper repair failed source=$source image=$image"
+        return 1
+    fi
+
+    log "desktop wallpaper repair skipped: no active wallpaper plugin"
+    return 1
+}
+
+sync_once() {
+    if ! is_enabled; then
+        return 0
+    fi
+
+    if toggle_in_progress; then
+        log "sync deferred: theme switch in progress"
+        return 0
+    fi
+
+    if [[ "$FORCE_RESUME" == 1 && "$(surfaces_mode)" == "theme" ]]; then
+        set_surfaces_mode synced
+        log "surfaces mode: synced (manual sync)"
+    fi
+
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"$STATE_DIR/sync.lock"
+        if ! flock -w 120 9; then
+            log "sync skipped: another sync is still running"
+            return 1
+        fi
+    fi
+
+    if [[ -n "$SDDM_TARGET_THEME" ]]; then
+        sddm_switch_theme "$SDDM_TARGET_THEME" || true
+        SDDM_TARGET_CURSOR=""
+    fi
+
+    local out
+    if ! out="$(query_desktop)"; then
+        log "sync failed: could not query plasmashell"
+        notify_error "Wallpaper sync failed" "Could not read the Plasma desktop wallpaper."
+        return 1
+    fi
+
+    local desktop_id="" plugin="" image="" preview="" fill="" color="" blur="" line
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        case "$line" in
+            WLS_ID=*) desktop_id="${line#*=}" ;;
+            WLS_PLUGIN=*) plugin="${line#*=}" ;;
+            WLS_IMAGE=*) image="${line#*=}" ;;
+            WLS_PREVIEW=*) preview="${line#*=}" ;;
+            WLS_FILLMODE=*) fill="${line#*=}" ;;
+            WLS_COLOR=*) color="${line#*=}" ;;
+            WLS_BLUR=*) blur="${line#*=}" ;;
+        esac
+    done <<< "$out"
+
+    if [[ -z "$image" && -n "$preview" && "$preview" != "null" ]]; then
+        image="$preview"
+    fi
+
+    local live_plugin="$plugin" live_image="$image"
+    if [[ "$(surfaces_mode)" == "theme" && "$FROM_TOGGLE" != 1 ]]; then
+        local recorded
+        recorded="$(cat "$THEME_WALLPAPER_FILE" 2>/dev/null || true)"
+        if [[ -n "$recorded" && -n "$live_image" && "$live_image" != "$recorded" ]]; then
+            set_surfaces_mode synced
+            log "surfaces mode: synced (desktop wallpaper changed: $live_image)"
+        fi
+    fi
+    if ! choose_wallpaper "$desktop_id" "$live_plugin" "$live_image"; then
+        log "sync failed: no wallpaper image in appletsrc, Plasma, lock screen, or plasmarc"
+        notify_error "Wallpaper sync failed" "Could not determine the active wallpaper image."
+        return 1
+    fi
+
+    local source="$CHOSEN_SOURCE"
+    plugin="$CHOSEN_PLUGIN"
+    image="$CHOSEN_IMAGE"
+    if [[ "$source" != "desktop" ]]; then
+        repair_desktop_wallpaper "$image" "$live_plugin" "$live_image" \
+            "$CHOSEN_FILE_ID" "$CHOSEN_FILE_PLUGIN" "$source" || true
+    fi
+
+    if [[ "$(surfaces_mode)" == "theme" ]]; then
+        return 0
+    fi
+
+    local resolved
+    resolved="$(resolve_wallpaper_image "$image")"
+    if [[ -z "$resolved" || ! -f "$resolved" ]]; then
+        log "sync failed: could not resolve a regular wallpaper image ($image -> ${resolved:-<empty>})"
+        notify_error "Wallpaper sync failed" "Could not resolve the active wallpaper image."
+        return 1
+    fi
+
+    local -a group=(--file "$LOCK_FILE" --group Greeter --group Wallpaper --group org.kde.image --group General)
+
+    if ! "$KWRITE" --file "$LOCK_FILE" --group Greeter --key WallpaperPlugin org.kde.image; then
+        log "sync failed: could not write WallpaperPlugin"
+        notify_error "Wallpaper sync failed" "Could not update the lock screen configuration."
+        return 1
+    fi
+
+    if ! "$KWRITE" "${group[@]}" --key Image "$resolved"; then
+        log "sync failed: could not write Image"
+        notify_error "Wallpaper sync failed" "Could not update the lock screen wallpaper."
+        return 1
+    fi
+
+    "$KWRITE" "${group[@]}" --key PreviewImage null >/dev/null 2>&1 || true
+    [[ -n "$fill" ]] && "$KWRITE" "${group[@]}" --key FillMode "$fill" >/dev/null 2>&1 || true
+    [[ -n "$color" ]] && "$KWRITE" "${group[@]}" --key Color "$color" >/dev/null 2>&1 || true
+    [[ -n "$blur" ]] && "$KWRITE" "${group[@]}" --key Blur "$blur" >/dev/null 2>&1 || true
+
+    splash_sync "$resolved" || true
+    ensure_splash_selected || true
+    sddm_sync "$resolved" || true
+
+    rm -f "$STATE_DIR/last-error-notify" 2>/dev/null || true
+    log "synced plugin=$plugin image=$image resolved=$resolved"
+    return 0
+}
+
+read_lock_key() {
+    "$KREAD" --file "$LOCK_FILE" --group Greeter --group Wallpaper --group org.kde.image --group General --key "$1" 2>/dev/null || true
+}
+
+cmd_resolve() {
+    local requested="${1:-}" out resolved
+    if [[ -n "$requested" ]]; then
+        resolved="$(resolve_wallpaper_image "$requested")"
+        [[ -n "$resolved" ]] || return 1
+        printf '%s\n' "$resolved"
+        return 0
+    fi
+
+    if ! out="$(query_desktop)"; then
+        log "resolve failed: could not query plasmashell"
+        return 1
+    fi
+    local desktop_id plugin image preview
+    desktop_id="$(sed -n 's/^WLS_ID=//p' <<< "$out" | head -n 1)"
+    plugin="$(sed -n 's/^WLS_PLUGIN=//p' <<< "$out" | head -n 1)"
+    image="$(sed -n 's/^WLS_IMAGE=//p' <<< "$out" | head -n 1)"
+    preview="$(sed -n 's/^WLS_PREVIEW=//p' <<< "$out" | head -n 1)"
+    if [[ -z "$image" && -n "$preview" && "$preview" != "null" ]]; then
+        image="$preview"
+    fi
+    if ! choose_wallpaper "$desktop_id" "$plugin" "$image"; then
+        log "resolve failed: no wallpaper image in appletsrc, Plasma, lock screen, or plasmarc"
+        return 1
+    fi
+    resolved="$(resolve_wallpaper_image "$CHOSEN_IMAGE")"
+    [[ -n "$resolved" ]] || return 1
+    printf '%s\n' "$resolved"
+}
+
+cmd_status() {
+    if [[ "${1:-}" == "--short" ]]; then
+        if is_enabled; then printf 'on\n'; else printf 'off\n'; fi
+        return 0
+    fi
+
+    if is_enabled; then
+        echo "Sync: on"
+    else
+        echo "Sync: off"
+    fi
+    echo "Surfaces mode: $(surfaces_mode)"
+
+    local lock_image
+    lock_image="$(read_lock_key Image)"
+    echo "Lock screen image: ${lock_image:-<none>}"
+
+    local out image preview plugin resolved desktop_id desired
+    resolved=""
+    if out="$(query_desktop)"; then
+        desktop_id="$(sed -n 's/^WLS_ID=//p' <<< "$out" | head -n 1)"
+        image="$(sed -n 's/^WLS_IMAGE=//p' <<< "$out" | head -n 1)"
+        preview="$(sed -n 's/^WLS_PREVIEW=//p' <<< "$out" | head -n 1)"
+        plugin="$(sed -n 's/^WLS_PLUGIN=//p' <<< "$out" | head -n 1)"
+        if [[ -z "$image" && -n "$preview" && "$preview" != "null" ]]; then
+            image="$preview"
+        fi
+        desired=""
+        if choose_wallpaper "$desktop_id" "$plugin" "$image"; then
+            desired="$CHOSEN_IMAGE"
+        fi
+        if [[ -n "$desired" ]]; then
+            resolved="$(resolve_wallpaper_image "$desired")"
+        fi
+        echo "Desktop plugin: ${plugin:-<none>}"
+        echo "Desktop image: ${image:-<none>}"
+        echo "Desktop source: ${CHOSEN_SOURCE:-<none>}"
+        echo "Desktop desired image: ${desired:-<none>}"
+        echo "Desktop active image: ${resolved:-<none>}"
+        if [[ -n "$resolved" && "$resolved" == "$lock_image" ]]; then
+            echo "Images match: yes"
+        else
+            echo "Images match: no"
+        fi
+    else
+        echo "Desktop image: <unavailable>"
+        echo "Desktop active image: <unavailable>"
+        echo "Images match: no"
+    fi
+
+    local sddm_theme sddm_theme_conf sddm_bg sddm_last sddm_key source
+    sddm_theme="$(sddm_current_theme)"
+    sddm_theme_conf="$SDDM_THEMES_DIR/$sddm_theme/theme.conf.user"
+    sddm_bg="$("$KREAD" --file "$sddm_theme_conf" --group General --key background 2>/dev/null || true)"
+    sddm_last="$(cat "$SDDM_LAST_FILE" 2>/dev/null || true)"
+    sddm_key=""
+    if [[ -n "$resolved" && -n "$sddm_theme" ]]; then
+        sddm_key="$sddm_theme|$resolved|$(stat -c '%s|%Y' -- "$resolved" 2>/dev/null || true)"
+    fi
+    echo "SDDM theme: ${sddm_theme:-<unknown>}"
+    echo "SDDM image: ${sddm_bg:-<none>}"
+    source="${sddm_last#*|}"
+    source="${source%|*}"
+    source="${source%|*}"
+    echo "SDDM source: ${source:-<none>}"
+    if [[ -n "$sddm_key" && "$sddm_key" == "$sddm_last" && -n "$sddm_bg" && "$sddm_bg" == "$SDDM_CACHE_DIR"/background.* ]]; then
+        echo "SDDM synced: yes"
+    else
+        echo "SDDM synced: no"
+    fi
+    if [[ -x "$SDDM_HELPER" ]]; then
+        echo "SDDM helper: installed"
+    else
+        echo "SDDM helper: missing"
+    fi
+
+    local splash_theme splash_last splash_key
+    splash_theme="$(splash_config_theme)"
+    splash_last="$(cat "$SPLASH_LAST_FILE" 2>/dev/null || true)"
+    splash_key=""
+    if [[ -n "$resolved" ]]; then
+        splash_key="$SPLASH_STYLE_VERSION|$resolved|$(stat -c '%s|%Y' -- "$resolved" 2>/dev/null || true)"
+    fi
+    echo "Splash theme: ${splash_theme:-<none>}"
+    echo "Splash mode: $(surfaces_mode)"
+    if [[ -f "$SPLASH_IMAGE" ]]; then
+        echo "Splash image: $SPLASH_IMAGE"
+    else
+        echo "Splash image: <none>"
+    fi
+    source="${splash_last#*|}"
+    source="${source%|*}"
+    source="${source%|*}"
+    echo "Splash source: ${source:-<none>}"
+    if [[ "$splash_theme" == "$SPLASH_THEME_ID" && -f "$SPLASH_IMAGE" && -n "$splash_key" && "$splash_key" == "$splash_last" ]]; then
+        echo "Splash synced: yes"
+    else
+        echo "Splash synced: no"
+    fi
+
+    if systemctl --user is-active --quiet wallpaper-lock-sync.path 2>/dev/null; then
+        echo "Watcher: active"
+    else
+        echo "Watcher: inactive"
+    fi
+}
+
+cmd_enable() {
+    mkdir -p "$STATE_DIR"
+    : > "$FLAG_FILE"
+    set_surfaces_mode synced
+    log "enabled"
+
+    local splash_ok=0
+    install_splash_theme || true
+
+    if ! sync_once; then
+        notify "Wallpaper sync enabled" "Initial sync failed. See $LOG_FILE."
+        return 1
+    fi
+
+    if [[ -f "$SPLASH_IMAGE" ]] && ensure_splash_selected; then
+        splash_ok=1
+    fi
+
+    if (( splash_ok )); then
+        case "$SDDM_SYNC_RESULT" in
+            ok | unchanged)
+                notify "Wallpaper sync enabled" "The lock screen, SDDM login screen, and welcome screen will mirror your desktop wallpaper."
+                ;;
+            skipped)
+                notify "Wallpaper sync enabled" "Lock screen and welcome screen sync are on; SDDM was not updated because the wallpaper is not a regular image file."
+                ;;
+            *)
+                notify "Wallpaper sync enabled" "Lock screen and welcome screen sync are on, but the SDDM login screen could not be updated. See $LOG_FILE."
+                ;;
+        esac
+    else
+        case "$SDDM_SYNC_RESULT" in
+            ok | unchanged)
+                notify "Wallpaper sync enabled" "Lock screen and SDDM sync are on, but the welcome screen could not be updated. See $LOG_FILE."
+                ;;
+            *)
+                notify "Wallpaper sync enabled" "Lock screen sync is on, but SDDM and the welcome screen could not be updated. See $LOG_FILE."
+                ;;
+        esac
+    fi
+}
+
+cmd_splash() {
+    set_surfaces_mode synced
+    mkdir -p "$STATE_DIR"
+    if ! install_splash_theme; then
+        notify "Welcome screen failed" "Could not install the dynamic splash theme. See $LOG_FILE."
+        return 1
+    fi
+
+    local out image preview resolved
+    if is_enabled; then
+        sync_once || true
+    else
+        if out="$(query_desktop)"; then
+            image="$(sed -n 's/^WLS_IMAGE=//p' <<< "$out" | head -n 1)"
+            preview="$(sed -n 's/^WLS_PREVIEW=//p' <<< "$out" | head -n 1)"
+            if [[ -z "$image" && -n "$preview" && "$preview" != "null" ]]; then
+                image="$preview"
+            fi
+            if [[ -n "$image" ]]; then
+                resolved="$(resolve_wallpaper_image "$image")"
+                if [[ -n "$resolved" && -f "$resolved" ]]; then
+                    splash_sync "$resolved" || true
+                else
+                    log "splash failed: could not resolve a regular wallpaper image ($image -> ${resolved:-<empty>})"
+                    SPLASH_SYNC_RESULT="failed"
+                fi
+            else
+                log "splash failed: no image reported by plasmashell"
+                SPLASH_SYNC_RESULT="failed"
+            fi
+        else
+            log "splash failed: could not query plasmashell"
+            SPLASH_SYNC_RESULT="failed"
+        fi
+    fi
+
+    if [[ -f "$SPLASH_IMAGE" && "$SPLASH_SYNC_RESULT" != "failed" ]]; then
+        if select_splash_theme; then
+            notify "Welcome screen updated" "The splash screen will use the current wallpaper."
+            return 0
+        fi
+        notify "Welcome screen failed" "Could not select the dynamic splash theme. See $LOG_FILE."
+        return 1
+    fi
+
+    notify "Welcome screen failed" "Could not generate the splash background. See $LOG_FILE."
+    return 1
+}
+
+cmd_disable() {
+    rm -f "$FLAG_FILE"
+    log "disabled"
+    notify "Wallpaper sync disabled" "The lock screen, SDDM, and welcome screen keep the last synced image. You can now choose them independently."
+}
+
+cmd_toggle() {
+    if is_enabled; then
+        cmd_disable
+    else
+        cmd_enable
+    fi
+}
+
+usage() {
+    cat <<EOF
+Usage: $SELF_NAME <command>
+
+Commands:
+  enable        Turn syncing on and mirror the current desktop wallpaper now
+  disable       Turn syncing off (lock screen, SDDM, splash keep the last image)
+  toggle        Switch syncing on/off
+  sync [--now] [--sddm-theme NAME] [--cursor NAME]
+                Sync now if syncing is enabled; the SDDM background is written
+                to NAME (and NAME becomes the active SDDM theme)
+  surfaces-mode [synced|theme]
+                Show or set whether lock screen, SDDM background and splash
+                follow the wallpaper (synced) or the applied theme's own (theme)
+  sddm-theme NAME [CURSOR]
+                Switch the active SDDM theme (and cursor) without syncing
+  splash        Generate the welcome screen and select the dynamic splash theme
+  resolve [path] Print the resolved active wallpaper image
+  status        Show sync state, wallpaper paths and watcher status
+  status --short
+                Print only "on" or "off"
+
+Config:
+  Desktop config: $APPLETSRC
+  Lock config:    $LOCK_FILE
+  SDDM cache:     $SDDM_CACHE_DIR
+  Splash theme:   $SPLASH_THEME_DIR
+  State:          $STATE_DIR
+EOF
+}
+
+case "${1:-}" in
+    enable) cmd_enable ;;
+    disable) cmd_disable ;;
+    toggle) cmd_toggle ;;
+    sync)
+        shift
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --sddm-theme) SDDM_TARGET_THEME="${2:-}"; shift 2 || shift ;;
+                --cursor) SDDM_TARGET_CURSOR="${2:-}"; shift 2 || shift ;;
+                --from-toggle) FROM_TOGGLE=1; shift ;;
+                --now) FORCE_RESUME=1; shift ;;
+                --reset-background) SDDM_RESET_BG=1; shift ;;
+                *) usage; exit 2 ;;
+            esac
+        done
+        sync_once
+        ;;
+    surfaces-mode | splash-mode)
+        shift
+        if [[ -z "${1:-}" ]]; then
+            surfaces_mode
+        else
+            set_surfaces_mode "$1" || { usage; exit 2; }
+            log "surfaces mode: $1"
+        fi
+        ;;
+    sddm-theme)
+        shift
+        SDDM_TARGET_THEME="${1:-}"
+        shift || true
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --reset-background) SDDM_RESET_BG=1 ;;
+                *) SDDM_TARGET_CURSOR="$1" ;;
+            esac
+            shift
+        done
+        [[ -n "$SDDM_TARGET_THEME" ]] || { usage; exit 2; }
+        sddm_switch_theme "$SDDM_TARGET_THEME"
+        ;;
+    splash) cmd_splash ;;
+    resolve)
+        shift
+        cmd_resolve "${1:-}"
+        ;;
+    status)
+        shift
+        cmd_status "${1:-}"
+        ;;
+    help | -h | --help) usage ;;
+    *)
+        usage
+        exit 2
+        ;;
+esac
