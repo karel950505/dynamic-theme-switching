@@ -7,7 +7,7 @@
 #
 # Usage: change_konsave_and_sddm_theme -t <theme name> -m <Light|Dark|Alt>
 
-THEME_TOGGLE="${THEME_TOGGLE:-${HOME:-/home/karel}/.local/bin/theme-toggle}"
+THEME_TOGGLE="${THEME_TOGGLE:-${HOME:?HOME is not set}/.local/bin/theme-toggle}"
 
 usage() {
     echo "Usage: $0 -t <theme name> -m <theme mode>"
@@ -17,7 +17,7 @@ usage() {
     echo "  -k  Keep the active wallpaper when the theme family changes"
     echo
     echo "Available profiles:"
-    "${HOME:-/home/karel}/.local/bin/konsave" -l 2>/dev/null
+    "${HOME:?HOME is not set}/.local/bin/konsave" -l 2>/dev/null
     exit 1
 }
 

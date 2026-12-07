@@ -1,5 +1,7 @@
 # dynamic-theme-switching
 
+![CI](https://github.com/karel950505/dynamic-theme-switching/actions/workflows/ci.yml/badge.svg)
+
 A complete, user-level KDE Plasma theme switching stack: light/dark pairs for six
 macOS-style theme families, a Latte "Do It Yourself Bar" menu, a system tray,
 an optional schedule, System Settings integration, and wallpaper-driven lock
@@ -8,10 +10,11 @@ screen / SDDM / splash generation.
 This repository contains **all custom code and patches** (scripts, wrappers,
 root helper, systemd units, QML patches, splash template, example configs).
 Large upstream visual assets are documented in [`assets/MANIFEST.md`](assets/MANIFEST.md)
-and are deliberately not versioned.
+and are deliberately **not versioned**. The `splash/` template includes neutral
+sample images only; `wallpaper-lock-sync splash` regenerates the package from the
+current wallpaper at runtime.
 
 ---
-
 ## 1. Architecture at a glance
 
 ```
@@ -34,17 +37,17 @@ and are deliberately not versioned.
    (Global Theme)      [KDE]        │  look-and-feel, cursor, KWin decoration,
                       LookAndFeel-  │  GTK/Qt live, wallpaper, qpdfview,
                       Package       │  lock/SDDM/splash mode
-                           │        │
-                           ▼        │
+                             │        │
+                             ▼        │
               theme-toggle-kcm-watch│
               (systemd .path)       │
                  ├─ resolve-lf      │
                  └─ apply-lf ───────┘
 
    Wallpaper file change ──▶ wallpaper-lock-sync.path ──▶ wallpaper-lock-sync sync
-                                      └─ pkexec ──▶ wallpaper-lock-sync-sddm (root)
-                                                     SDDM theme + background + cursor
-                                      └─ regenerates org.karel.wallpaperlocksync.splash
+                                         └─ pkexec ──▶ wallpaper-lock-sync-sddm (root)
+                                                        SDDM theme + background + cursor
+                                         └─ regenerates org.karel.wallpaperlocksync.splash
 ```
 
 Everything that changes a theme converges on `switch()` in `bin/theme-toggle`.
@@ -52,7 +55,6 @@ That is why applying a Global Theme in System Settings now behaves exactly like
 picking the same theme in the DIY bar.
 
 ---
-
 ## 2. Entry points in detail
 
 ### 2.1 DIY bar (`diys/`)
@@ -144,7 +146,6 @@ chosen theme's `theme.conf.user`, and sets `Current` and `CursorTheme` in
 is required; `pkexec` handles authorization.
 
 ---
-
 ## 3. The switch pipeline (`bin/theme-toggle`)
 
 Supported pairs (from `FAMILIES` in `bin/theme-toggle`):
@@ -185,9 +186,9 @@ For every switch the following happens, in order:
 9. Sync GTK/Qt live (`gsettings`, `org.kde.GtkConfig`), re-check the applied
    state, and sync qpdfview's lightness inversion and session database.
 10. Start `wallpaper-lock-sync` with the target SDDM theme and cursor when
-    surfaces are synced; otherwise hand SDDM the theme's own background.
+     surfaces are synced; otherwise hand SDDM the theme's own background.
 11. Write `applied-lf` and release the lock. On any failure, restore from the
-    newest manifest and re-apply the previous Global Theme.
+     newest manifest and re-apply the previous Global Theme.
 
 Commands:
 
@@ -208,7 +209,6 @@ family mapping and the same `switch()` as the DIY bar instead of duplicating
 logic.
 
 ---
-
 ## 4. Splash generation (`splash/`)
 
 `splash/` is the committed template for the user-installed package
@@ -224,7 +224,6 @@ the QML/metadata, renders previews with ImageMagick, and selects the splash in
 from the committed sample; that is expected.
 
 ---
-
 ## 5. Repository map
 
 | Path | What it is / where it runs |
@@ -267,7 +266,6 @@ Details, Text, Tribar in Plymouth; Breeze in Splash Screen. Each override adds
 `KSortFilterProxyModel` and remaps proxy/source rows so selection still works.
 
 ---
-
 ## 6. Installation
 
 Prerequisites: KDE Plasma 5, `konsave`, `kreadconfig5`/`kwriteconfig5`,
@@ -277,7 +275,7 @@ running `systemctl --user`. Install the visual packages listed in
 `assets/MANIFEST.md` first.
 
 ```
-git clone git@github.com:karel950505/dynamic-theme-switching.git
+git clone https://github.com/karel950505/dynamic-theme-switching.git
 cd dynamic-theme-switching
 ./install.sh          # prompts before touching anything
 ```
@@ -295,7 +293,6 @@ wallpaper-lock-sync.path wallpaper-lock-sync.service wallpaper-lock-sync.timer`)
 No system packages are modified.
 
 ---
-
 ## 7. Configuration and state
 
 | File | Purpose |
@@ -319,7 +316,6 @@ the backend); `WLS_*` variables in `wallpaper-lock-sync` for every state/config
 path, SDDM runner/helper and splash package location.
 
 ---
-
 ## 8. Operations and troubleshooting
 
 ```
@@ -349,13 +345,36 @@ Common issues:
   `org.kde.image` and `a2n.blur`.
 
 ---
-
 ## 9. Security and provenance
 
 No credentials, tokens or secrets are stored in this repository. The only
 privileged component is `root-helper/wallpaper-lock-sync-sddm`, which validates
-all names and restricts image sources to the invoking user's home before
-writing SDDM configuration. Author strings and some legacy hardcoded
-`/home/karel` paths are preserved in the scripts as historical provenance;
-`install.sh` uses `$HOME`/XDG variables for all new installs. Editor history,
-Plasma notes, logs, backups and machine-specific live configs are excluded.
+theme and cursor names, restricts image sources to the invoking user's home,
+validates the SDDM theme read from configuration, and refuses cursor themes
+containing symlinks before publishing them as root. No sudoers entry or custom
+Polkit action is required; `pkexec` handles authorization.
+
+Hardcoded `/home/karel` paths are preserved only in `legacy/` as historical
+baselines; `legacy/` is not installed by `install.sh` and should not be run
+as-is. Active scripts use `$HOME`/XDG variables. Editor history, Plasma notes,
+logs, backups and machine-specific live configs are excluded.
+
+---
+## License
+
+This repository is licensed under the [GPL-3.0-only](LICENSE) license.
+
+Third-party visual themes, icons, cursors, wallpapers, and KDE packages are
+not redistributed here; install them from their upstream sources and respect
+their licenses. Patches target KDE/vinceliuice packages and retain upstream
+licensing where applicable.
+
+---
+## Credits
+
+- KDE Plasma/Breeze splash QML and loading spinners (GPL-2.0-or-later): basis
+  for `splash/`.
+- vinceliuice WhiteSur/Mac theme collections: upstream visual themes referenced
+  in `assets/MANIFEST.md`.
+- a2n.blur: wallpaper plugin referenced in `assets/MANIFEST.md`.
+- Line Awesome: font referenced by the DIYS bar example.

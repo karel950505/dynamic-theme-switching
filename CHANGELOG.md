@@ -1,0 +1,14 @@
+# Changelog
+
+## [1.0.0] - 2026-12-07
+
+### Added
+- Initial public release: theme switching stack for KDE Plasma 5.
+- DIYS bar menu, system tray, schedule, Global Theme watcher, wallpaper/lock/SDDM/splash sync.
+- QML patches for KCM and wallpaper reload.
+- Dynamic splash template with neutral sample images.
+- CI, Dependabot, LICENSE, SECURITY, and publication hygiene.
+
+### Security
+- Hardened root helper: validate SDDM theme from config; reject symlink-containing cursor themes before root publication.
+- Removed active hardcoded `/home/karel` paths; autostart uses `$HOME`.

@@ -145,12 +145,16 @@ ensure_system_cursor() {
     [[ -n "$home" ]] || err "cannot determine home for uid $uid"
     for base in "$home/.icons" "$home/.local/share/icons"; do
         [[ -d "$base/$name/cursors" && ! -L "$base/$name" ]] || continue
-        if [[ -n "$(find "$base/$name" -type l -print -quit)" ]]; then
-            err "refusing to publish cursor theme containing symlinks: $name"
+        if [[ -n "$(find "$base/$name" ! -type f ! -type d ! -type l -print -quit)" ]]; then
+            err "refusing to publish cursor theme with special files: $name"
         fi
         tmp="$(mktemp -d "$ICON_BASE/.${name}.XXXXXX")"
         trap 'rm -rf "$tmp"' EXIT
-        cp -r --no-preserve=ownership,mode -- "$base/$name/." "$tmp/"
+        cp -r --no-dereference --no-preserve=ownership,mode -- "$base/$name/." "$tmp/"
+        if [[ -n "$(find "$tmp" -type l -print -quit)" ]]; then
+            trap 'rm -rf "$tmp"' EXIT
+            err "refusing to publish cursor theme containing symlinks: $name"
+        fi
         find "$tmp" -type d -exec chmod 755 {} +
         find "$tmp" -type f -exec chmod 644 {} +
         chown -R root:root "$tmp" 2>/dev/null || true
@@ -172,6 +176,7 @@ theme="$theme_arg"
 if [[ -z "$theme" ]]; then
     theme="$(conf_value Current)"
 fi
+[[ -n "$theme" ]] && name_ok "$theme" || err "invalid SDDM theme name: ${theme:-<none>}"
 
 if [[ "$reset_bg" == 1 ]]; then
     [[ -n "$theme" && -d "$THEME_BASE/$theme" ]] || err "could not determine the SDDM theme to reset"
