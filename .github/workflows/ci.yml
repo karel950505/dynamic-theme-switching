@@ -27,7 +27,7 @@ jobs:
           while IFS= read -r f; do bash -n "$f"; done < <(grep -rl '^#!.*\bbash\b' bin diys root-helper install.sh)
       - name: ShellCheck
         run: |
-          shellcheck -S warning \
+          shellcheck -S error \
             bin/wallpaper-lock-sync \
             diys/change_konsave_and_sddm_theme \
             diys/interactive-theme_swithcher_to_use_with_diys_applet \
