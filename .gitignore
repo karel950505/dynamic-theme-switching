@@ -4,3 +4,10 @@ __pycache__/
 .DS_Store
 .state/
 backups/
+*.tmp
+*.bak
+.venv/
+venv/
+.idea/
+.vscode/
+.cache/

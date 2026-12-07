@@ -2,7 +2,7 @@
 Type=Application
 Name=Theme Toggle Tray
 Comment=Light/dark theme toggle in the system tray
-Exec=/home/karel/.local/bin/theme-toggle-tray
+Exec=/bin/sh -c "exec \"\$HOME/.local/bin/theme-toggle-tray\""
 Icon=preferences-desktop-theme
 Terminal=false
 Categories=Utility;

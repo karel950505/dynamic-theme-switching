@@ -2,7 +2,8 @@
 
 The scripts and patches in this repository are the complete source of truth for
 the switching logic. The visual assets they consume are large, mostly upstream
-theme packages, and are intentionally **not committed**. This file records where
+theme packages, and are intentionally **not committed**, except for the neutral
+`splash/` sample images. This file records where
 each one lives on the configured machine and where to obtain it.
 
 ## Installed theme packages (external, upstream)
@@ -79,3 +80,10 @@ is regenerated from the current wallpaper by:
 That command regenerates `contents/splash/images/background.jpg`, the previews,
 `metadata.desktop`, `metadata.json` and `Splash.qml`, then selects the splash in
 `~/.config/ksplashrc`.
+
+## Committed splash samples
+
+The `splash/` template contains neutral placeholder images only. Runtime
+`wallpaper-lock-sync splash` regenerates `background.jpg`, previews, metadata
+and `Splash.qml` from the current wallpaper. Do not commit Apple-branded or
+other third-party visual assets here.

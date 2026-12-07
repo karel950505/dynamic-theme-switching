@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck desktop-file-utils imagemagick
+      - name: Shell syntax
+        run: |
+          while IFS= read -r f; do bash -n "$f"; done < <(grep -rl '^#!.*\bbash\b' bin diys root-helper install.sh)
+      - name: ShellCheck
+        run: |
+          shellcheck -S error \
+            bin/wallpaper-lock-sync \
+            diys/change_konsave_and_sddm_theme \
+            diys/interactive-theme_swithcher_to_use_with_diys_applet \
+            root-helper/wallpaper-lock-sync-sddm \
+            install.sh
+      - name: Python syntax
+        run: |
+          python3 - <<'PY'
+          import ast, pathlib
+          for p in pathlib.Path("bin").iterdir():
+              if p.is_file() and "python3" in p.read_text(encoding="utf-8", errors="ignore").splitlines()[0]:
+                  ast.parse(p.read_text(encoding="utf-8"))
+          PY
+      - name: Validate JSON
+        run: python3 -m json.tool splash/metadata.json >/dev/null
+      - name: Validate desktop entry
+        run: desktop-file-validate autostart/theme-toggle-tray.desktop
+      - name: Guard against hardcoded home paths
+        run: |
+          if grep -RInE '/home/[A-Za-z0-9._-]+' bin diys autostart systemd-user install.sh configs patches; then
+            echo "Hardcoded /home/ path found in active files" >&2
+            exit 1
+          fi
