@@ -158,7 +158,7 @@ ensure_system_cursor() {
         find "$tmp" -type d -exec chmod 755 {} +
         find "$tmp" -type f -exec chmod 644 {} +
         chown -R root:root "$tmp" 2>/dev/null || true
-        rm -rf "$ICON_BASE/$name"
+        rm -rf -- "$ICON_BASE/${name:?}"
         mv -T "$tmp" "$ICON_BASE/$name"
         trap - EXIT
         return 0

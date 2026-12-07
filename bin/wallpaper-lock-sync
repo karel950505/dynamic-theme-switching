@@ -157,7 +157,7 @@ theme_variant() {
     for value in "$lookandfeel" "$scheme" "$plasma"; do
         lower="${value,,}"
         case "$lower" in
-            *dark* | *night* | *black* | *midnight* | *noir*)
+            *dark*|*night*|*black*|*midnight*|*noir*)
                 printf 'dark\n'
                 return 0
                 ;;
@@ -167,7 +167,7 @@ theme_variant() {
     for value in "$lookandfeel" "$scheme" "$plasma"; do
         lower="${value,,}"
         case "$lower" in
-            *light* | *white* | *day*)
+            *light*|*white*|*day*)
                 printf 'light\n'
                 return 0
                 ;;
