@@ -145,6 +145,23 @@ class ThemeTray:
         self.rollback_action.triggered.connect(self.rollback)
         self.menu.addAction(self.rollback_action)
 
+        self.theme_menu = QMenu("Switch theme", self.menu)
+        families = self.run_families()
+        if not families:
+            empty_action = QAction("No themes found", self.theme_menu)
+            empty_action.setEnabled(False)
+            self.theme_menu.addAction(empty_action)
+        for family_name, modes in families:
+            family_menu = QMenu(family_name, self.theme_menu)
+            for mode in modes:
+                action = QAction(mode, family_menu)
+                action.triggered.connect(
+                    lambda _checked=False, f=family_name, m=mode: self.start(["apply", f, m])
+                )
+                family_menu.addAction(action)
+            self.theme_menu.addMenu(family_menu)
+        self.menu.addMenu(self.theme_menu)
+
         self.menu.addSeparator()
 
         self.quit_action = QAction("Quit", self.menu)
@@ -158,6 +175,28 @@ class ThemeTray:
         self.refresh()
         self.tray.show()
         QTimer.singleShot(0, self.refresh)
+
+    def run_families(self) -> list[tuple[str, list[str]]]:
+        if not THEME_TOGGLE.is_file():
+            return []
+        try:
+            proc = subprocess.run(
+                [str(THEME_TOGGLE), "list", "--json"],
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+            data = json.loads(proc.stdout)
+        except Exception:
+            return []
+        if not isinstance(data, dict):
+            return []
+        return [
+            (str(item["name"]), [str(mode) for mode in item["modes"]])
+            for item in data.get("families", [])
+            if isinstance(item, dict) and item.get("name") and item.get("modes")
+        ]
 
     def run_status(self) -> str:
         if not THEME_TOGGLE.is_file():
@@ -241,6 +280,7 @@ class ThemeTray:
         self.toggle_action.setEnabled(False)
         self.refresh_action.setEnabled(False)
         self.rollback_action.setEnabled(False)
+        self.theme_menu.setEnabled(False)
         self.sync_menu.setEnabled(False)
         self.schedule_enabled_action.setEnabled(False)
         self.schedule_edit_action.setEnabled(False)
@@ -251,6 +291,7 @@ class ThemeTray:
         self.toggle_action.setEnabled(True)
         self.refresh_action.setEnabled(True)
         self.rollback_action.setEnabled(True)
+        self.theme_menu.setEnabled(True)
         self.sync_menu.setEnabled(True)
         self.schedule_enabled_action.setEnabled(True)
         self.schedule_edit_action.setEnabled(True)
@@ -343,6 +384,7 @@ class ThemeTray:
         self.toggle_action.setEnabled(not busy)
         self.refresh_action.setEnabled(not busy)
         self.rollback_action.setEnabled(not busy)
+        self.theme_menu.setEnabled(not busy)
         self.schedule_menu.setEnabled(not busy)
         self.sync_menu.setEnabled(not busy)
 

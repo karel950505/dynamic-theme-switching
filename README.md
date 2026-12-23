@@ -3,12 +3,12 @@
 ![CI](https://github.com/karel950505/dynamic-theme-switching/actions/workflows/ci.yml/badge.svg)
 
 A complete, user-level KDE Plasma theme switching stack: light/dark pairs for six
-macOS-style theme families, a Latte "Do It Yourself Bar" menu, a system tray,
-an optional schedule, System Settings integration, and wallpaper-driven lock
+macOS-style theme families, a system tray with a theme switcher menu, an
+optional schedule, System Settings integration, and wallpaper-driven lock
 screen / SDDM / splash generation.
 
-This repository contains **all custom code and patches** (scripts, wrappers,
-root helper, systemd units, QML patches, splash template, example configs).
+This repository contains **all custom code and patches** (scripts, root helper,
+systemd units, QML patches, splash template, example configs).
 Large upstream visual assets are documented in [`assets/MANIFEST.md`](assets/MANIFEST.md)
 and are deliberately **not versioned**. The `splash/` template includes neutral
 sample images only; `wallpaper-lock-sync splash` regenerates the package from the
@@ -18,19 +18,9 @@ current wallpaper at runtime.
 ## 1. Architecture at a glance
 
 ```
-                    ┌──────────────────────┐
-   Latte DIY bar ──▶│ interactive-theme_   │  builds a menu string, sends it
-   (startup script) │ swicher_...applet    │  over DBus to org.kde.plasma.doityourselfbar
-                    └──────────┬───────────┘
-                               ▼
-                    ┌──────────────────────┐
-                    │ change_konsave_and_  │  -t FAMILY -m Light|Dark|Alt
-                    │ sddm_theme           │
-                    └──────────┬───────────┘
-                               ▼
    tray ───────────────▶ ┌──────────────────────┐
    (PyQt5)  toggle/set   │      theme-toggle    │◀── schedule timer
-                         │      switch()        │    (systemd user)
+   Switch theme menu     │      switch()        │    (systemd user)
                          └──────────┬───────────┘
                                     │
    System Settings ──▶ kdeglobals   │  applies: Konsave visual entries,
@@ -52,45 +42,26 @@ current wallpaper at runtime.
 
 Everything that changes a theme converges on `switch()` in `bin/theme-toggle`.
 That is why applying a Global Theme in System Settings now behaves exactly like
-picking the same theme in the DIY bar.
+picking the same theme in the tray's **Switch theme** menu.
 
 ---
 ## 2. Entry points in detail
 
-### 2.1 DIY bar (`diys/`)
-
-`diys/interactive-theme_swithcher_to_use_with_diys_applet` is installed to
-`/usr/bin/`. Latte's `org.kde.plasma.doityourselfbar` runs it with `ID` and
-`VIEW` arguments (see `configs/latte-diys-applet.snippet`). The script emits a
-pipe-delimited menu with `qdbus`:
-
-```
-qdbus org.kde.plasma.doityourselfbar /id_$ID \
-      org.kde.plasma.doityourselfbar.pass "$DATA"
-```
-
-Each menu leaf calls:
-
-```
-change_konsave_and_sddm_theme -t MacSonoma -m Light
-```
-
-Families: `MacWhiteSur` (Light/Alt/Dark), `MacMonterey`, `MacVentura`,
-`MacSonoma`, `MacTahoe`, `MacGoldenGate` (Light/Dark).
-
-`diys/change_konsave_and_sddm_theme` (installed byte-identical to
-`/usr/bin/change_konsave_and_sddm_theme`) is a thin compatibility wrapper:
-it parses `-t/-m/-k` and `exec`s `~/.local/bin/theme-toggle apply FAMILY MODE`.
-The original pre-refactor script is preserved in `legacy/`.
-
-### 2.2 Tray (`bin/theme-toggle-tray`)
+### 2.1 Tray (`bin/theme-toggle-tray`)
 
 PyQt5 system tray, autostarted by `autostart/theme-toggle-tray.desktop`.
-It displays `theme-toggle status --short`, offers light/dark toggle, schedule
-editor and wallpaper-sync controls, and launches `theme-toggle toggle`,
-`theme-toggle set`, `theme-toggle schedule ...` and `wallpaper-lock-sync`.
+It displays `theme-toggle status --short`, offers light/dark toggle, theme
+selection, rollback, schedule editor and wallpaper-sync controls, and launches
+`theme-toggle toggle`, `theme-toggle apply`, `theme-toggle rollback`,
+`theme-toggle schedule ...` and `wallpaper-lock-sync`.
 
-### 2.3 Schedule (`systemd-user/theme-toggle-schedule.*`)
+The **Switch theme** menu sits between **Rollback last switch** and **Quit**.
+It has one submenu per family, and each family submenu lists its modes:
+`Light` and `Dark` for every family, plus `Alt` for `MacWhiteSur`. Each entry
+runs `theme-toggle apply FAMILY MODE`. The family and mode list comes from
+`theme-toggle list --json`.
+
+### 2.2 Schedule (`systemd-user/theme-toggle-schedule.*`)
 
 `theme-toggle schedule set --light 06:00 --dark 18:00 --enable` writes
 `~/.config/theme-toggle/schedule.conf` and installs the user timer. The timer
@@ -98,7 +69,7 @@ runs `theme-toggle schedule apply`, which picks the variant for the current
 time and calls the same `switch()`. The timer is installed but **not enabled**
 by `install.sh`; enable it explicitly when wanted.
 
-### 2.4 System Settings / Global Theme (`bin/theme-toggle-kcm-watch`)
+### 2.3 System Settings / Global Theme (`bin/theme-toggle-kcm-watch`)
 
 The Global Theme KCM calls `kcm.save()`, which writes
 `[KDE] LookAndFeelPackage` in `~/.config/kdeglobals`. QML cannot spawn a
@@ -121,7 +92,7 @@ process, so the bridge is a systemd user path unit:
 your custom Global Themes are offered; the other KCM patches do the same for
 colors, desktop themes, window decorations, Plymouth and splash screens.
 
-### 2.5 Wallpaper, lock screen, SDDM and splash (`bin/wallpaper-lock-sync`)
+### 2.4 Wallpaper, lock screen, SDDM and splash (`bin/wallpaper-lock-sync`)
 
 `systemd-user/wallpaper-lock-sync.path` watches
 `plasma-org.kde.plasma.desktop-appletsrc`; the timer re-checks periodically.
@@ -200,12 +171,12 @@ theme-toggle apply FAMILY Light|Dark|Alt [--keep-wallpaper] [--dry-run] [--no-no
 theme-toggle apply-lf <global-theme-id> [--keep-wallpaper] [--dry-run] [--no-notify]
 theme-toggle resolve-lf <global-theme-id>          # exit 0 if mapped
 theme-toggle rollback [--no-notify]
-theme-toggle list
+theme-toggle list [--json]
 theme-toggle schedule status|enable|disable|apply|set --light HH:MM --dark HH:MM [--enable|--disable]
 ```
 
 `resolve-lf` and `apply-lf` exist so the settings watcher reuses the same
-family mapping and the same `switch()` as the DIY bar instead of duplicating
+family mapping and the same `switch()` as the tray instead of duplicating
 logic.
 
 ---
@@ -230,19 +201,17 @@ from the committed sample; that is expected.
 | --- | --- |
 | `bin/theme-toggle` | Main orchestrator; user, `~/.local/bin/`. |
 | `bin/theme-toggle-kcm-watch` | System Settings bridge; user, `~/.local/bin/`. |
-| `bin/theme-toggle-tray` | PyQt5 tray UI; user, `~/.local/bin/`. |
+| `bin/theme-toggle-tray` | PyQt5 tray UI with the Switch theme menu; user, `~/.local/bin/`. |
 | `bin/wallpaper-lock-sync` | Wallpaper→lock/SDDM/splash sync; user, `~/.local/bin/`. |
-| `diys/interactive-theme_swithcher_to_use_with_diys_applet` | Latte DIY menu generator; root, `/usr/bin/`. |
-| `diys/change_konsave_and_sddm_theme` | DIY menu → backend wrapper; root, `/usr/bin/`. |
 | `root-helper/wallpaper-lock-sync-sddm` | Privileged SDDM helper; root, `/usr/local/libexec/`. |
-| `legacy/*.orig`, `legacy/lf-orig/` | Pre-refactor scripts and original LnF defaults; baselines for patches. |
+| `legacy/*.orig`, `legacy/lf-orig/` | Pre-refactor files and original LnF defaults; baselines for patches. |
 | `patches/kcm-*.patch` | Six System Settings QML overrides (hide stock themes, remap proxy rows). |
 | `patches/wallpaper-imagestackview-qml.patch` | Defer wallpaper reload on color-scheme change (`Qt.callLater`). |
 | `patches/lookandfeel-*-defaults.patch` | Pin `WhiteSur-cursors` in four Global Theme defaults. |
 | `splash/` | Dynamic splash package template. |
 | `systemd-user/` | Seven user units (watcher, schedule, sync path/service/timer). |
 | `autostart/theme-toggle-tray.desktop` | Tray autostart (KDE only). |
-| `configs/` | Example Konsave config, schedule config, Latte applet snippet. |
+| `configs/` | Example Konsave config and schedule config. |
 | `assets/MANIFEST.md` | Where the non-versioned visual assets live and how to obtain them. |
 | `install.sh` | Explicit opt-in installer for all of the above. |
 
@@ -280,11 +249,11 @@ cd dynamic-theme-switching
 ./install.sh          # prompts before touching anything
 ```
 
-`install.sh` copies user scripts to `~/.local/bin`, the DIYS wrappers to
-`/usr/bin`, the helper to `/usr/local/libexec` via `sudo`, applies the QML
-patches into the user KCM/wallpaper trees, installs the systemd units and
-autostart entry, copies the splash template, and installs example configs only
-when the real ones are absent. It enables the watcher and wallpaper-sync units;
+`install.sh` copies user scripts to `~/.local/bin`, the helper to
+`/usr/local/libexec` via `sudo` when it differs, applies the QML patches into
+the user KCM/wallpaper trees, installs the systemd units and autostart entry,
+copies the splash template, and installs example configs only when the real
+ones are absent. It enables the watcher and wallpaper-sync units;
 the schedule timer is left disabled.
 
 To remove: delete the installed files and disable the units
@@ -311,8 +280,8 @@ No system packages are modified.
 Environment overrides: `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME`,
 `THEME_TOGGLE_NO_NOTIFY`, `THEME_TOGGLE_CURSOR`,
 `THEME_TOGGLE_SCHEDULE_CONFIG`, `THEME_TOGGLE_SYSTEMD_USER_DIR`,
-`THEME_TOGGLE_SYSTEMCTL` (backend); `THEME_TOGGLE` (watcher and wrapper path to
-the backend); `WLS_*` variables in `wallpaper-lock-sync` for every state/config
+`THEME_TOGGLE_SYSTEMCTL` (backend); `THEME_TOGGLE` (watcher path to the
+backend); `WLS_*` variables in `wallpaper-lock-sync` for every state/config
 path, SDDM runner/helper and splash package location.
 
 ---
@@ -377,4 +346,3 @@ licensing where applicable.
 - vinceliuice WhiteSur/Mac theme collections: upstream visual themes referenced
   in `assets/MANIFEST.md`.
 - a2n.blur: wallpaper plugin referenced in `assets/MANIFEST.md`.
-- Line Awesome: font referenced by the DIYS bar example.

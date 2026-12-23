@@ -24,13 +24,11 @@ jobs:
           sudo apt-get install -y shellcheck desktop-file-utils imagemagick
       - name: Shell syntax
         run: |
-          while IFS= read -r f; do bash -n "$f"; done < <(grep -rl '^#!.*\bbash\b' bin diys root-helper install.sh)
+          while IFS= read -r f; do bash -n "$f"; done < <(grep -rl '^#!.*\bbash\b' bin root-helper install.sh)
       - name: ShellCheck
         run: |
           shellcheck -S error \
             bin/wallpaper-lock-sync \
-            diys/change_konsave_and_sddm_theme \
-            diys/interactive-theme_swithcher_to_use_with_diys_applet \
             root-helper/wallpaper-lock-sync-sddm \
             install.sh
       - name: Python syntax
@@ -47,7 +45,7 @@ jobs:
         run: desktop-file-validate autostart/theme-toggle-tray.desktop
       - name: Guard against hardcoded home paths
         run: |
-          if grep -RInE '/home/[A-Za-z0-9._-]+' bin diys autostart systemd-user install.sh configs patches; then
+          if grep -RInE '/home/[A-Za-z0-9._-]+' bin autostart systemd-user install.sh configs patches; then
             echo "Hardcoded /home/ path found in active files" >&2
             exit 1
           fi

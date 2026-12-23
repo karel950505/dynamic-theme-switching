@@ -16,24 +16,35 @@ apply_patch() {
     tmp="$(mktemp -d)"
     mkdir -p "$(dirname -- "${tmp}/${rel}")" "$(dirname -- "${target}")"
     cp -- "$source" "${tmp}/${rel}"
-    patch -d "$tmp" -p1 --forward < "${REPO_DIR}/patches/${patch}"
+    if patch -d "$tmp" -p1 -R --dry-run < "${REPO_DIR}/patches/${patch}" >/dev/null 2>&1; then
+        printf 'already applied: %s\n' "$patch"
+    else
+        patch -d "$tmp" -p1 --forward < "${REPO_DIR}/patches/${patch}"
+    fi
     install -m 644 "${tmp}/${rel}" "${target}"
     rm -rf -- "$tmp"
 }
 
 log "This installs the dynamic theme switching scripts and patches."
-log "User files go under ${HOME}; root files go to /usr/bin and /usr/local/libexec."
+log "User files go under ${HOME}; the root helper goes to /usr/local/libexec."
 read -r -p "Continue? [y/N] " answer
 [[ "$answer" =~ ^[Yy]$ ]] || { printf 'Aborted.\n'; exit 1; }
 
 log "Installing user scripts"
 mkdir -p "$LOCAL_BIN"
-install -m 755 "$REPO_DIR"/bin/* "$LOCAL_BIN"/
+find "$REPO_DIR/bin" -maxdepth 1 -type f -exec install -m 755 {} "$LOCAL_BIN"/ \;
 
-log "Installing DIYS bar wrappers and privileged helper"
-"$SUDO" install -D -m 755 "$REPO_DIR/diys/change_konsave_and_sddm_theme" /usr/bin/change_konsave_and_sddm_theme
-"$SUDO" install -D -m 755 "$REPO_DIR/diys/interactive-theme_swithcher_to_use_with_diys_applet" /usr/bin/interactive-theme_swithcher_to_use_with_diys_applet
-"$SUDO" install -D -m 755 "$REPO_DIR/root-helper/wallpaper-lock-sync-sddm" /usr/local/libexec/wallpaper-lock-sync-sddm
+install_root_file() {
+    local src="$1" dst="$2"
+    if [[ -f "$dst" ]] && cmp -s "$src" "$dst"; then
+        printf 'up to date: %s\n' "$dst"
+        return 0
+    fi
+    "$SUDO" install -D -m 755 "$src" "$dst"
+}
+
+log "Installing privileged helper"
+install_root_file "$REPO_DIR/root-helper/wallpaper-lock-sync-sddm" /usr/local/libexec/wallpaper-lock-sync-sddm
 
 log "Applying System Settings (KCM) patches"
 apply_patch kcm-colors-main-qml.patch contents/ui/main.qml \

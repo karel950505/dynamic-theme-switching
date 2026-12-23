@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- Tray `Switch theme` menu with one submenu per family and Light/Dark entries (Alt for MacWhiteSur).
+- `theme-toggle list --json` for the tray menu.
+
+### Removed
+- DIY bar scripts, Latte layout install step and their docs. The tray menu replaces them; Latte is no longer needed.
+
 ## [1.0.0] - 2026-12-07
 
 ### Added

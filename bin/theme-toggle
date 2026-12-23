@@ -2118,7 +2118,14 @@ def cmd_status(short: bool = False) -> int:
     return 0
 
 
-def cmd_list() -> int:
+def cmd_list(as_json: bool = False) -> int:
+    if as_json:
+        families = []
+        for family in FAMILIES:
+            modes = ["Light", "Alt", "Dark"] if family["name"] == "MacWhiteSur" else ["Light", "Dark"]
+            families.append({"name": family["name"], "modes": modes})
+        print(json.dumps({"families": families}))
+        return 0
     for family in FAMILIES:
         print(
             f"{family['name']}: "
@@ -2319,7 +2326,8 @@ def main(argv: list[str] | None = None) -> int:
     p_rollback = sub.add_parser("rollback", help="restore the latest backup")
     p_rollback.add_argument("--no-notify", action="store_true")
 
-    sub.add_parser("list", help="list supported theme pairs")
+    p_list = sub.add_parser("list", help="list supported theme pairs")
+    p_list.add_argument("--json", action="store_true", help="print families and modes as JSON")
 
     p_schedule = sub.add_parser("schedule", help="manage scheduled light/dark switching")
     schedule_sub = p_schedule.add_subparsers(
@@ -2342,7 +2350,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "status":
         return cmd_status(args.short)
     if args.command == "list":
-        return cmd_list()
+        return cmd_list(args.json)
     if args.command == "toggle":
         return switch(None, dry_run=args.dry_run, no_notify=args.no_notify)
     if args.command == "set":
