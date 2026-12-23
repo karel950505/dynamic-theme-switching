@@ -59,7 +59,8 @@ The **Switch theme** menu sits between **Rollback last switch** and **Quit**.
 It has one submenu per family, and each family submenu lists its modes:
 `Light` and `Dark` for every family, plus `Alt` for `MacWhiteSur`. Each entry
 runs `theme-toggle apply FAMILY MODE`. The family and mode list comes from
-`theme-toggle list --json`.
+`theme-toggle list --json`, which combines the built-in families with saved
+Konsave profiles.
 
 ### 2.2 Schedule (`systemd-user/theme-toggle-schedule.*`)
 
@@ -119,7 +120,7 @@ is required; `pkexec` handles authorization.
 ---
 ## 3. The switch pipeline (`bin/theme-toggle`)
 
-Supported pairs (from `FAMILIES` in `bin/theme-toggle`):
+Built-in pairs (from `BASE_FAMILIES` in `bin/theme-toggle`):
 
 | Family | Light LF / Dark LF | Konsave profiles | Color schemes |
 | --- | --- | --- | --- |
@@ -130,9 +131,17 @@ Supported pairs (from `FAMILIES` in `bin/theme-toggle`):
 | MacMonterey | `com.github.vinceliuice.Monterey` / `Monterey-dark` | `MacMonterey-Light` / `-Dark` | `Monterey` / `MontereyDark` |
 | MacWhiteSur | `com.github.vinceliuice.WhiteSur` / `WhiteSur-dark` | `MacWhiteSur-Light` / `-Dark` | `WhiteSur` / `WhiteSurDark` |
 
-`WhiteSur Alt` is a special light variant with LF ID
-`com.github.vinceliuice.whitesur-alt` and profile `MacWhiteSur-Alt`; it has no
-light/dark pair and is skipped by the watcher.
+Each family has Light and Dark modes, plus Alt when an Alt profile exists.
+`MacWhiteSur` has `MacWhiteSur-Alt` (LF ID `com.github.vinceliuice.whitesur-alt`,
+label `WhiteSur Alt`). Alt profiles have no light/dark pair and are skipped by
+the watcher (toggle, schedule and `resolve-lf`).
+
+Saved Konsave profiles under `~/.config/konsave/profiles/` are discovered
+automatically. The name must end in `-Light`, `-Dark` or `-Alt`; the part before
+it is the family. The Global Theme ID and color scheme come from the profile's
+`configs/kdeglobals`. A profile is skipped when its `conf.yaml` is missing or
+its Global Theme is not installed. Discovered families come after the built-in
+families, sorted by name.
 
 For every switch the following happens, in order:
 

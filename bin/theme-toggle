@@ -124,7 +124,12 @@ LANDING_TILE_KEYS = (
     ("dark", "DefaultDarkLookAndFeel"),
 )
 
-FAMILIES: list[dict[str, Any]] = [
+MODE_ORDER = ("light", "alt", "dark")
+PROFILE_MODE_RE = re.compile(
+    r"^(?P<family>.+)-(?P<mode>light|dark|alt)$", re.IGNORECASE
+)
+
+BASE_FAMILIES: list[dict[str, Any]] = [
     {
         "name": "MacVentura",
         "label": {"dark": "MacVentura Dark", "light": "MacVentura Light"},
@@ -177,13 +182,26 @@ FAMILIES: list[dict[str, Any]] = [
     },
     {
         "name": "MacWhiteSur",
-        "label": {"dark": "WhiteSur Dark", "light": "WhiteSur Light"},
-        "profiles": {"dark": "MacWhiteSur-Dark", "light": "MacWhiteSur-Light"},
+        "label": {
+            "dark": "WhiteSur Dark",
+            "light": "WhiteSur Light",
+            "alt": "WhiteSur Alt",
+        },
+        "profiles": {
+            "dark": "MacWhiteSur-Dark",
+            "light": "MacWhiteSur-Light",
+            "alt": "MacWhiteSur-Alt",
+        },
         "lf": {
             "dark": "com.github.vinceliuice.WhiteSur-dark",
             "light": "com.github.vinceliuice.WhiteSur",
+            "alt": "com.github.vinceliuice.whitesur-alt",
         },
-        "schemes": {"dark": "WhiteSurDark", "light": "WhiteSur"},
+        "schemes": {
+            "dark": "WhiteSurDark",
+            "light": "WhiteSur",
+            "alt": "WhiteSurAlt",
+        },
     },
 ]
 
@@ -286,7 +304,10 @@ def mark_applied(lf_id: str) -> None:
 
 def update_landing_page_tiles(family: dict[str, Any]) -> None:
     for variant, key in LANDING_TILE_KEYS:
-        value = str(family["lf"][variant])
+        lf_id = family["lf"].get(variant)
+        if not lf_id:
+            continue
+        value = str(lf_id)
         if kread(KDE_GLOBALS, "KDE", key=key).lower() == value.lower():
             continue
         kwrite(KDE_GLOBALS, "KDE", key=key, value=value)
@@ -444,18 +465,106 @@ def lf_defaults_path(lf_id: str) -> Path | None:
     return None
 
 
+def _read_profile_value(profile_dir: Path, group: str, key: str) -> str:
+    path = profile_dir / "configs" / "kdeglobals"
+    if not path.is_file():
+        return ""
+    parser = configparser.RawConfigParser(strict=False, interpolation=None)
+    parser.optionxform = str
+    try:
+        parser.read(path, encoding="utf-8")
+    except (OSError, configparser.Error):
+        return ""
+    return parser.get(group, key, fallback="").strip()
+
+
+def _norm_family_name(name: str) -> str:
+    return re.sub(r"[\s_-]+", "", name).lower()
+
+
+def modes_for(family: dict[str, Any]) -> list[str]:
+    return [mode for mode in MODE_ORDER if mode in family["profiles"]]
+
+
+def discover_families() -> list[dict[str, Any]]:
+    """Combine the built-in families with saved Konsave profiles."""
+    families: list[dict[str, Any]] = []
+    by_key: dict[str, dict[str, Any]] = {}
+    for family in BASE_FAMILIES:
+        entry = {
+            "name": family["name"],
+            "label": dict(family["label"]),
+            "profiles": dict(family["profiles"]),
+            "lf": dict(family["lf"]),
+            "schemes": dict(family["schemes"]),
+        }
+        families.append(entry)
+        full = _norm_family_name(entry["name"])
+        by_key[full] = entry
+        by_key[full.removeprefix("mac")] = entry
+
+    discovered: list[dict[str, Any]] = []
+    if KONSAVE_PROFILES.is_dir():
+        profile_dirs = sorted(
+            path for path in KONSAVE_PROFILES.iterdir() if path.is_dir()
+        )
+        for profile_dir in profile_dirs:
+            match = PROFILE_MODE_RE.match(profile_dir.name)
+            if match is None or not (profile_dir / "conf.yaml").is_file():
+                continue
+            raw_family = match.group("family").strip(" -_")
+            mode = match.group("mode").lower()
+            if not raw_family:
+                continue
+            key = _norm_family_name(raw_family)
+            family = by_key.get(key) or by_key.get(key.removeprefix("mac"))
+            if family is not None and mode in family["profiles"]:
+                continue
+            lf_id = _read_profile_value(profile_dir, "KDE", "LookAndFeelPackage")
+            if not lf_id or not lf_installed(lf_id):
+                continue
+            if family is None:
+                family = {
+                    "name": raw_family,
+                    "label": {},
+                    "profiles": {},
+                    "lf": {},
+                    "schemes": {},
+                }
+                by_key[key] = family
+                discovered.append(family)
+            scheme = _read_profile_value(profile_dir, "General", "ColorScheme")
+            family["profiles"][mode] = profile_dir.name
+            family["lf"][mode] = lf_id
+            family["label"].setdefault(mode, f"{family['name']} {mode.capitalize()}")
+            if scheme:
+                family["schemes"][mode] = scheme
+
+    families.extend(sorted(discovered, key=lambda item: str(item["name"]).lower()))
+    return families
+
+
+FAMILIES = discover_families()
+
+
 def current_info() -> dict[str, Any]:
     lf = kread(KDE_GLOBALS, "KDE", key="LookAndFeelPackage")
     lf_lower = lf.lower()
-    if lf_lower in NO_PAIR_LFS:
+    alt_lfs = {
+        str(family["lf"]["alt"]).lower()
+        for family in FAMILIES
+        if "alt" in family["lf"]
+    }
+    if lf_lower in NO_PAIR_LFS or lf_lower in alt_lfs:
         raise ThemeError(
             "The current global theme has no light/dark pair: "
             f"{lf or '<unknown>'}"
         )
 
     for family in FAMILIES:
-        for variant, candidate in family["lf"].items():
-            if lf_lower == candidate.lower():
+        for variant in ("light", "dark"):
+            candidate = family["lf"].get(variant)
+            if candidate and lf_lower == str(candidate).lower():
                 return {
                     "family": family,
                     "variant": variant,
@@ -466,8 +575,9 @@ def current_info() -> dict[str, Any]:
 
     scheme = kread(KDE_GLOBALS, "General", key="ColorScheme").lower()
     for family in FAMILIES:
-        for variant, candidate in family["schemes"].items():
-            if scheme == candidate.lower():
+        for variant in ("light", "dark"):
+            candidate = family["schemes"].get(variant)
+            if candidate and scheme == str(candidate).lower():
                 return {
                     "family": family,
                     "variant": variant,
@@ -485,6 +595,10 @@ def current_info() -> dict[str, Any]:
 def target_info(current: dict[str, Any], requested: str | None = None) -> dict[str, Any]:
     variant = requested or ("light" if current["variant"] == "dark" else "dark")
     family = current["family"]
+    if variant not in family["profiles"]:
+        raise ThemeError(
+            f"Theme family {family['name']} has no {variant.capitalize()} mode"
+        )
     return {
         "family": family,
         "variant": variant,
@@ -495,9 +609,9 @@ def target_info(current: dict[str, Any], requested: str | None = None) -> dict[s
 
 
 def family_by_name(name: str) -> dict[str, Any]:
-    wanted = re.sub(r"[\s_-]+", "", name).lower()
+    wanted = _norm_family_name(name)
     for family in FAMILIES:
-        full = str(family["name"]).lower()
+        full = _norm_family_name(str(family["name"]))
         if wanted in {full, full.removeprefix("mac")}:
             return family
     raise ThemeError(
@@ -510,8 +624,9 @@ def target_for_lf(lf_id: str) -> dict[str, Any]:
     """Resolve an installed Global Theme ID to a supported light/dark pair."""
     wanted = str(lf_id or "").strip().lower()
     for family in FAMILIES:
-        for variant, candidate in family["lf"].items():
-            if wanted == str(candidate).lower():
+        for variant in ("light", "dark"):
+            candidate = family["lf"].get(variant)
+            if candidate and wanted == str(candidate).lower():
                 return {
                     "family": family,
                     "variant": variant,
@@ -525,6 +640,7 @@ def target_for_lf(lf_id: str) -> dict[str, Any]:
             str(family["lf"][variant])
             for family in FAMILIES
             for variant in ("dark", "light")
+            if variant in family["lf"]
         )
     )
 
@@ -532,21 +648,16 @@ def target_for_lf(lf_id: str) -> dict[str, Any]:
 def explicit_target(family_name: str, mode: str) -> dict[str, Any]:
     family = family_by_name(family_name)
     wanted = mode.strip().lower()
-    if wanted == "alt":
-        if family["name"] != "MacWhiteSur":
-            raise ThemeError("The Alt mode only exists for MacWhiteSur")
-        return {
-            "family": family,
-            "variant": "light",
-            "lf": "com.github.vinceliuice.WhiteSur-alt",
-            "profile": "MacWhiteSur-Alt",
-            "label": "WhiteSur Alt",
-        }
-    if wanted not in {"light", "dark"}:
+    if wanted not in {"light", "dark", "alt"}:
         raise ThemeError(f"Unknown theme mode {mode!r}; expected Light, Dark or Alt")
+    if wanted not in family["profiles"]:
+        available = ", ".join(item.capitalize() for item in modes_for(family))
+        raise ThemeError(
+            f"Theme family {family['name']} has no {mode} mode; available: {available}"
+        )
     return {
         "family": family,
-        "variant": wanted,
+        "variant": "light" if wanted == "alt" else wanted,
         "lf": family["lf"][wanted],
         "profile": family["profiles"][wanted],
         "label": family["label"][wanted],
@@ -1477,7 +1588,9 @@ def verify_switch(target: dict[str, Any], cursor: str) -> None:
     if lf.lower() != str(target["lf"]).lower():
         log(f"verify: global theme is {lf!r}, expected {target['lf']!r}")
     for variant, key in LANDING_TILE_KEYS:
-        expected = str(target["family"]["lf"][variant])
+        expected = str(target["family"]["lf"].get(variant) or "")
+        if not expected:
+            continue
         actual = kread(KDE_GLOBALS, "KDE", key=key)
         if actual.lower() != expected.lower():
             log(f"verify: landing page {variant} tile is {actual!r}, expected {expected!r}")
@@ -1804,8 +1917,8 @@ def switch(
 
         print(f"Current: {current_label(current)} ({current['lf']})")
         print(f"Target:  {target['label']} ({target['lf']})")
-        print(f"Light tile: {target['family']['lf']['light']}")
-        print(f"Dark tile: {target['family']['lf']['dark']}")
+        print(f"Light tile: {target['family']['lf'].get('light', '<none>')}")
+        print(f"Dark tile: {target['family']['lf'].get('dark', '<none>')}")
         print(f"Profile: {target['profile']}")
         print(f"SDDM theme: {sddm_theme or '<none: left unchanged>'}")
         print(f"Cursor: {cursor or '<unchanged>'}")
@@ -2087,7 +2200,12 @@ def cmd_status(short: bool = False) -> int:
         print(current["variant"])
         return 0
 
-    target = target_info(current)
+    try:
+        target = target_info(current)
+    except ThemeError as exc:
+        print(f"Current: {current_label(current)}")
+        print(f"Target: none ({exc})")
+        return 1
     wallpaper = wallpaper_query()
     image = wallpaper.get("image", "")
     active_image = active_wallpaper_image(image)
@@ -2120,18 +2238,21 @@ def cmd_status(short: bool = False) -> int:
 
 def cmd_list(as_json: bool = False) -> int:
     if as_json:
-        families = []
-        for family in FAMILIES:
-            modes = ["Light", "Alt", "Dark"] if family["name"] == "MacWhiteSur" else ["Light", "Dark"]
-            families.append({"name": family["name"], "modes": modes})
+        families = [
+            {
+                "name": family["name"],
+                "modes": [mode.capitalize() for mode in modes_for(family)],
+            }
+            for family in FAMILIES
+        ]
         print(json.dumps({"families": families}))
         return 0
     for family in FAMILIES:
-        print(
-            f"{family['name']}: "
-            f"{family['profiles']['dark']} / {family['profiles']['light']}"
+        summary = ", ".join(
+            f"{mode.capitalize()}: {family['profiles'][mode]}"
+            for mode in modes_for(family)
         )
-    print("No pair: MacWhiteSur-Alt")
+        print(f"{family['name']}: {summary}")
     return 0
 
 
@@ -2297,8 +2418,8 @@ def main(argv: list[str] | None = None) -> int:
     p_apply = sub.add_parser(
         "apply", help="switch to a specific theme family and mode"
     )
-    p_apply.add_argument("family", help="MacVentura, MacSonoma, MacTahoe, MacGoldenGate, MacMonterey, MacWhiteSur")
-    p_apply.add_argument("mode", help="Light, Dark or (MacWhiteSur only) Alt")
+    p_apply.add_argument("family", help="theme family (built-in or from a saved Konsave profile)")
+    p_apply.add_argument("mode", help="Light, Dark, or Alt when the family has it")
     p_apply.add_argument("--dry-run", action="store_true")
     p_apply.add_argument("--no-notify", action="store_true")
     p_apply.add_argument(

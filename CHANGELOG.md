@@ -5,6 +5,7 @@
 ### Added
 - Tray `Switch theme` menu with one submenu per family and Light/Dark entries (Alt for MacWhiteSur).
 - `theme-toggle list --json` for the tray menu.
+- Automatic discovery of saved Konsave profiles (`<Family>-Light`, `-Dark`, `-Alt`) in `theme-toggle list`, `apply` and the tray menu. Profiles need a valid `conf.yaml` and an installed Global Theme.
 
 ### Removed
 - DIY bar scripts, Latte layout install step and their docs. The tray menu replaces them; Latte is no longer needed.
